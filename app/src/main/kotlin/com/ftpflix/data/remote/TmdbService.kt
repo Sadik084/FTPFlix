@@ -91,6 +91,12 @@ interface TmdbService {
         @Query("primary_release_date.lte") primaryReleaseDateLte: String? = null,
         @Query("first_air_date.gte") firstAirDateGte: String? = null,
         @Query("first_air_date.lte") firstAirDateLte: String? = null,
+        @Query("with_status") withStatus: String? = null,
+        @Query("with_release_type") withReleaseType: String? = null,
+        @Query("with_runtime.gte") withRuntimeGte: Int? = null,
+        @Query("with_type") withType: String? = null,
+        @Query("with_watch_providers") withWatchProviders: String? = null,
+        @Query("watch_region") watchRegion: String? = null,
         // Certification filters
         @Query("certification") certification: String? = null,
         @Query("certification_country") certificationCountry: String? = null,

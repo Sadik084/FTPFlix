@@ -13,6 +13,8 @@ import com.ftpflix.data.repository.MyListRepository
 import com.ftpflix.data.repository.TmdbFeedRepository
 import com.ftpflix.domain.feed.Shelf
 import dagger.hilt.android.lifecycle.HiltViewModel
+import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -69,7 +71,7 @@ class HomeViewModel @Inject constructor(
                 )
             }.collect { incoming ->
                 _state.update { prev ->
-                    // Keep the last hero so it doesn't blink out during a refresh.
+                    // Keep the last hero visible while refreshing.
                     val hero = incoming.hero ?: prev.hero
                     incoming.copy(
                         hero = hero,
@@ -111,7 +113,10 @@ class HomeViewModel @Inject constructor(
             _refreshing.value = true
             try {
                 feedRepo.refresh()
-            } catch (_: Exception) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Home feed refresh failed", e)
             } finally {
                 _refreshing.value = false
             }
@@ -141,4 +146,8 @@ class HomeViewModel @Inject constructor(
 
     private val _refreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _refreshing.asStateFlow()
+
+    companion object {
+        private const val TAG = "HomeViewModel"
+    }
 }
