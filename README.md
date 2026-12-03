@@ -31,7 +31,7 @@ FTPFlix pulls a handful of openly available third-party sources into one Materia
 - **Wider audio support:** AC-3, E-AC-3, DTS and TrueHD play through a bundled FFmpeg decoder, which fixes MKV files that used to play with no sound.
 - **Continue Watching:** jump back into a movie or episode right where you stopped, with your progress saved on your device.
 - **Your library:** My List and watch history, all stored on your device.
-- **Source control:** turn sources on or off and set the primary and fallback order in Settings.
+- **Source control:** turn sources on or off and drag to set the priority/fallback order in Settings.
 - **In-app updates:** the app checks the update manifest and installs the APK that matches your device's ABI.
 - **No ads, no tracking, no account needed.**
 

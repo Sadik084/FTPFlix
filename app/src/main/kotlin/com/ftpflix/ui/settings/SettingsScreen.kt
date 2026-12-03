@@ -2,8 +2,19 @@ package com.ftpflix.ui.settings
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateBounds
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,20 +26,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.Movie
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -43,30 +48,53 @@ import androidx.compose.material3.Snackbar
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.LookaheadScope
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import com.ftpflix.core.util.formatBytes
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import com.ftpflix.sources.resolve.StreamSource
 import com.ftpflix.ui.theme.Spacing
 import com.ftpflix.update.AppUpdateStatus
+import kotlin.math.roundToInt
 
-// Material 3 settings: grouped cards with icon tiles, badges, destructive row, dialogs.
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 fun SettingsScreen(
@@ -176,63 +204,19 @@ fun SettingsScreen(
             Spacer(Modifier.height(Spacing.xl))
 
             SectionLabel("Stream Sources")
-            GroupCard {
-                val sources = listOf(
-                    StreamSource.CIRCLE_FTP,
-                    StreamSource.ROAR_ZONE,
-                    StreamSource.HD_HUB,
-                    StreamSource.HYPER,
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Spacing.lg)
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(24.dp))
+            ) {
+                ReorderableSourceList(
+                    sources = sourceOrder,
+                    enabledSources = enabledSources,
+                    onReorder = vm::setOrder,
+                    onToggle = vm::toggleSource,
                 )
-                sources.forEachIndexed { index, source ->
-                    val enabled = source in enabledSources
-                    val isPrimary = sourceOrder.firstOrNull() == source
-                    // Cascade position among enabled sources; primary is 1st.
-                    val fallbackRank = sourceOrder.filter { it in enabledSources }.indexOf(source) + 1
-                    SettingsRow(
-                        icon = when (source) {
-                            StreamSource.CIRCLE_FTP -> Icons.Rounded.Language
-                            StreamSource.ROAR_ZONE -> Icons.Rounded.Movie
-                            StreamSource.HD_HUB -> Icons.Rounded.Link
-                            StreamSource.HYPER -> Icons.Rounded.Bolt
-                            StreamSource.AUTO -> Icons.Rounded.PlayArrow
-                        },
-                        title = source.label,
-                        subtitle = when {
-                            !enabled -> "Disabled"
-                            isPrimary -> "Primary source"
-                            else -> "Fallback $fallbackRank"
-                        },
-                        badge = if (isPrimary && enabled) "Primary" else null,
-                        trailing = {
-                            Switch(
-                                checked = enabled,
-                                onCheckedChange = { vm.toggleSource(source, it) }
-                            )
-                        }
-                    )
-                    if (index != sources.lastIndex) GroupDivider()
-                }
-                GroupDivider()
-                Column(
-                    Modifier.padding(horizontal = Spacing.md, vertical = 10.dp)
-                ) {
-                    Text(
-                        "Primary Source",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Row(
-                        Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
-                    ) {
-                        sourceOrder.filter { it in enabledSources }.forEach { s ->
-                            PrimarySourceChip(
-                                label = s.label,
-                                selected = sourceOrder.firstOrNull() == s,
-                            ) { vm.setPrimary(s) }
-                        }
-                    }
-                }
             }
 
             Spacer(Modifier.height(Spacing.xl))
@@ -486,22 +470,281 @@ private fun SettingsRow(
     }
 }
 
-@Composable
-private fun PrimarySourceChip(label: String, selected: Boolean, onClick: () -> Unit) {
-    Text(
-        label,
-        style = MaterialTheme.typography.labelMedium,
-        color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-        modifier = Modifier
-            .clip(RoundedCornerShape(50))
-            .background(
-                if (selected) MaterialTheme.colorScheme.primary
-                else MaterialTheme.colorScheme.surfaceContainerHighest
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 8.dp)
-    )
+/** Reorders [all]'s enabled slots to [enabledOrder]; disabled sources stay put. */
+internal fun applyDropOrder(all: List<StreamSource>, enabledOrder: List<StreamSource>): List<StreamSource> {
+    val enabledSet = enabledOrder.toSet()
+    val positions = all.indices.filter { all[it] in enabledSet }
+    if (positions.size != enabledOrder.size) return all
+    return all.toMutableList().also { out ->
+        positions.forEachIndexed { i, pos -> out[pos] = enabledOrder[i] }
+    }
 }
+
+@Composable
+private fun ReorderableSourceList(
+    sources: List<StreamSource>,
+    enabledSources: Set<StreamSource>,
+    onReorder: (List<StreamSource>) -> Unit,
+    onToggle: (StreamSource, Boolean) -> Unit,
+) {
+    val disabled = sources.filter { it !in enabledSources }
+    val enabled = sources.filter { it in enabledSources }
+
+    var order by remember { mutableStateOf(enabled) }
+    var draggedItem by remember { mutableStateOf<StreamSource?>(null) }
+    var dragBaseIndex by remember { mutableIntStateOf(0) }
+    var dragDeltaY by remember { mutableFloatStateOf(0f) }
+    var settleJob by remember { mutableStateOf<Job?>(null) }
+    val rowHeights = remember { mutableMapOf<StreamSource, Int>() }
+
+    var liftTranslation by remember { mutableFloatStateOf(0f) }
+    val settleAnim = remember { Animatable(0f) }
+    var settleReady by remember { mutableStateOf(false) }
+
+    val coroutineScope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+
+    LaunchedEffect(enabled) {
+        if (draggedItem == null) order = enabled
+    }
+
+    val settleSpec = spring<Float>(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = Spring.StiffnessMedium,
+    )
+    val settleDpSpec = spring<Dp>(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = Spring.StiffnessMedium,
+    )
+
+    fun settleAndRelease() {
+        settleJob?.cancel()
+        settleJob = coroutineScope.launch {
+            settleAnim.snapTo(liftTranslation)
+            settleReady = true
+            settleAnim.animateTo(0f, settleSpec)
+            settleReady = false
+            liftTranslation = 0f
+            draggedItem = null
+            settleJob = null
+        }
+    }
+
+    val dragNestedScroll = remember(draggedItem) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset =
+                if (draggedItem != null) available else Offset.Zero
+        }
+    }
+
+    LookaheadScope {
+        val lookaheadScope = this
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .animateContentSize()
+                .nestedScroll(dragNestedScroll)
+        ) {
+            order.filter { it in enabledSources }.forEachIndexed { index, source ->
+                key(source) {
+                val dragging = draggedItem == source
+
+                val interactionSource = remember(source) { MutableInteractionSource() }
+                val isPressed by interactionSource.collectIsPressedAsState()
+                val pressAlpha by animateFloatAsState(
+                    targetValue = if (isPressed) 1f else 0f,
+                    animationSpec = tween(120),
+                    label = "pressAlpha",
+                )
+                val liftScale by animateFloatAsState(
+                    targetValue = when {
+                        dragging -> 1.03f
+                        isPressed -> 0.96f
+                        else -> 1f
+                    },
+                    animationSpec = settleSpec,
+                    label = "liftScale",
+                )
+                val liftElevation by animateDpAsState(
+                    targetValue = if (dragging) 12.dp else 0.dp,
+                    animationSpec = settleDpSpec,
+                    label = "liftElevation",
+                )
+
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .then(
+                            if (dragging) Modifier
+                            else Modifier.animateBounds(lookaheadScope)
+                        )
+                        .zIndex(if (dragging) 1f else 0f)
+                        .graphicsLayer {
+                            scaleX = liftScale
+                            scaleY = liftScale
+                            translationY = when {
+                                !dragging -> 0f
+                                settleReady -> settleAnim.value
+                                else -> liftTranslation
+                            }
+                        }
+                        .shadow(liftElevation, RoundedCornerShape(16.dp))
+                        .background(
+                            if (dragging) MaterialTheme.colorScheme.surfaceContainerHighest
+                            else Color.Transparent,
+                            RoundedCornerShape(16.dp),
+                        )
+                        .onGloballyPositioned {
+                            rowHeights[source] = it.size.height
+                        }
+                ) {
+                    Box {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = Spacing.md, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Spacing.md)
+                        ) {
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .semantics {
+                                    contentDescription = "${source.label}; long press to reorder"
+                                }
+                                .pointerInput(source) {
+                                    detectDragGesturesAfterLongPress(
+                                        onDragStart = {
+                                            settleJob?.cancel()
+                                            settleJob = null
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            draggedItem = source
+                                            dragBaseIndex = index
+                                            dragDeltaY = 0f
+                                            liftTranslation = 0f
+                                            settleReady = false
+                                        },
+                                        onDrag = { change, amount ->
+                                            change.consume()
+                                            val h = (rowHeights[source]
+                                                ?: return@detectDragGesturesAfterLongPress).toFloat()
+                                            if (h <= 0f) return@detectDragGesturesAfterLongPress
+                                            val last = order.lastIndex
+                                            dragDeltaY = (dragDeltaY + amount.y).coerceIn(
+                                                -dragBaseIndex * h,
+                                                (last - dragBaseIndex) * h,
+                                            )
+                                            val current = order.indexOf(source)
+                                            val target = (dragBaseIndex + (dragDeltaY / h).roundToInt())
+                                                .coerceIn(0, last)
+                                            if (target != current) {
+                                                order = order.toMutableList().apply {
+                                                    add(target, removeAt(current))
+                                                }
+                                            }
+                                            val shift = (order.indexOf(source) - dragBaseIndex) * h
+                                            liftTranslation = dragDeltaY - shift
+                                        },
+                                        onDragEnd = {
+                                            val next = applyDropOrder(sources, order)
+                                            if (next != sources) onReorder(next)
+                                            settleAndRelease()
+                                        },
+                                        onDragCancel = { settleAndRelease() },
+                                    )
+                                }
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable(
+                                    interactionSource = interactionSource,
+                                    indication = null,
+                                    onClick = {},
+                                )
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(42.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        (index + 1).toString(),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                Column(Modifier.weight(1f)) {
+                                    Text(source.label, style = MaterialTheme.typography.bodyMedium)
+                                }
+                                Icon(
+                                    Icons.Rounded.DragHandle,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = true,
+                            onCheckedChange = { onToggle(source, it) }
+                        )
+                        }
+                        if (index != order.lastIndex) GroupDivider()
+                        Box(
+                            Modifier
+                                .matchParentSize()
+                                .alpha(pressAlpha)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)),
+                        )
+                    }
+                }
+                }
+            }
+        }
+    }
+
+    if (disabled.isNotEmpty()) {
+        if (enabled.isNotEmpty()) GroupDivider()
+        disabled.forEachIndexed { i, source ->
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Spacing.md, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.md)
+            ) {
+                Box(
+                    Modifier
+                        .size(42.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.5f)),
+                    contentAlignment = Alignment.Center
+                ) {}
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        source.label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+                    )
+                    Text(
+                        "Disabled",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                    )
+                }
+                Switch(checked = false, onCheckedChange = { onToggle(source, it) })
+            }
+            if (i != disabled.lastIndex) GroupDivider()
+        }
+    }
+}
+
+
 
 @Composable
 private fun TrailingBadge(text: String) {

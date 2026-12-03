@@ -8,7 +8,6 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.ftpflix.sources.resolve.StreamSource
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -31,8 +30,7 @@ class SourceSettingsStore @Inject constructor(
             ?.split(',')
             ?.mapNotNull { runCatching { StreamSource.valueOf(it.trim()) }.getOrNull() }
             .orEmpty()
-        // Append sources added after the order was persisted (e.g. Hyper).
-        (stored + DEFAULT_ORDER.filter { it !in stored }).ifEmpty { DEFAULT_ORDER }
+        normalizeOrder(stored)
     }
 
     val enabledSources: Flow<Set<StreamSource>> = context.sourceSettingsDataStore.data.map { prefs ->
@@ -44,13 +42,9 @@ class SourceSettingsStore @Inject constructor(
         }
     }
 
-    suspend fun setPrimary(source: StreamSource) {
-        val order = sourceOrder.first()
-        if (order.firstOrNull() == source) return
+    suspend fun setOrder(order: List<StreamSource>) {
         context.sourceSettingsDataStore.edit { prefs ->
-            prefs[keyOrder] = (listOf(source) + order.filter { it != source })
-                .map { it.name }
-                .joinToString(",")
+            prefs[keyOrder] = order.joinToString(",") { it.name }
         }
     }
 
@@ -72,5 +66,9 @@ class SourceSettingsStore @Inject constructor(
             StreamSource.HD_HUB,
             StreamSource.HYPER
         )
+
+        /** Appends sources added after the order was persisted (e.g. Hyper); falls back to [DEFAULT_ORDER]. */
+        fun normalizeOrder(stored: List<StreamSource>): List<StreamSource> =
+            (stored + DEFAULT_ORDER.filter { it !in stored }).ifEmpty { DEFAULT_ORDER }
     }
 }
