@@ -352,20 +352,27 @@ class MetadataRepository @Inject constructor(
         }
 
         val genreParam = filters.genres.joinToString(",").takeIf { it.isNotBlank() }
-        val languageParam = filters.languages.joinToString(",").takeIf { it.isNotBlank() }
         val minRating = filters.minRating.takeIf { it > 0 }
 
         val yearGte = filters.yearFrom?.let { "$it-01-01" }
         val yearLte = filters.yearTo?.let { "$it-12-31" }
 
+        // TMDB accepts one original language per query, so fan out per combo.
+        val languages = filters.languages.takeIf { it.isNotEmpty() }?.toList() ?: listOf(null)
+        val combos = browsableKinds.flatMap { kind ->
+            val certs = if (selected.isEmpty()) {
+                listOf<String?>(null)
+            } else {
+                certsFor(kind, country).filter { it in selected }.map { it as String? }
+            }
+            certs.flatMap { cert ->
+                languages.map { lang -> Triple(kind, lang, cert) }
+            }
+        }
+
         val outcomes = coroutineScope {
-            browsableKinds.flatMap { kind ->
-                val certs = if (selected.isEmpty()) {
-                    listOf<String?>(null)
-                } else {
-                    certsFor(kind, country).filter { it in selected }.map { it as String? }
-                }
-                certs.map { cert ->
+            combos.chunked(DISCOVER_BATCH).flatMap { batch ->
+                batch.map { (kind, lang, cert) ->
                     async(Dispatchers.IO) {
                         tmdbCall {
                             tmdb.discover(
@@ -374,7 +381,7 @@ class MetadataRepository @Inject constructor(
                                 sortBy = discoverSortFor(kind, filters.sortBy),
                                 withGenres = genreParam,
                                 voteAverageGte = minRating,
-                                withOriginalLanguage = languageParam,
+                                withOriginalLanguage = lang,
                                 primaryReleaseDateGte = if (kind == "movie") yearGte else null,
                                 primaryReleaseDateLte = if (kind == "movie") yearLte else null,
                                 firstAirDateGte = if (kind == "tv") yearGte else null,
@@ -384,8 +391,8 @@ class MetadataRepository @Inject constructor(
                             ).results.map { it.toCandidate(kind) }
                         }
                     }
-                }
-            }.awaitAll()
+                }.awaitAll()
+            }
         }
         if (outcomes.isNotEmpty() && outcomes.all { it.isFailure }) {
             throw SearchUnavailableException("TMDB discover failed", outcomes.first().exceptionOrNull())
@@ -579,6 +586,8 @@ private const val SEARCH_PAGES_FILTERED = 2
 private const val MAX_CERT_LOOKUPS = 40
 // Concurrent certification lookups.
 private const val CERT_CONCURRENCY = 6
+// Concurrent discover requests for filtered browsing.
+private const val DISCOVER_BATCH = 4
 
 private const val CARD_TTL_MS = 30L * 24 * 60 * 60 * 1000
 private const val NEGATIVE_CACHE_MS = 6L * 60 * 60 * 1000
