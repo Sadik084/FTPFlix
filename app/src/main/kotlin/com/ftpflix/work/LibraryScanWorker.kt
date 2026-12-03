@@ -8,8 +8,6 @@ import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 @EntryPoint
 @InstallIn(SingletonComponent::class)
@@ -27,9 +25,7 @@ class LibraryScanWorker(
             applicationContext,
             WorkerEntryPoint::class.java,
         )
-        withContext(Dispatchers.Default) {
-            entry.feedRepository().refresh()
-        }
+        entry.feedRepository().refresh()
         Result.success()
     } catch (_: Exception) {
         Result.retry()
