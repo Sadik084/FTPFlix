@@ -579,25 +579,28 @@ fun PlayerScreen(
                         )
                     }
                     Spacer(Modifier.height(Spacing.xs))
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-                        verticalAlignment = Alignment.CenterVertically
+                    Box(
+                        Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center
                     ) {
-                        GlassPill(Icons.Rounded.GraphicEq, "Audio") { openPanel = Panel.Audio }
-                        GlassPill(Icons.Rounded.Subtitles, "Subs") { openPanel = Panel.Subs }
-                        if (vm.hasEpisodes) {
-                            GlassPill(
-                                Icons.AutoMirrored.Rounded.PlaylistPlay, "Episodes"
-                            ) { openPanel = Panel.Episodes }
+                        Row(
+                            Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            GlassPill(Icons.Rounded.GraphicEq, "Audio") { openPanel = Panel.Audio }
+                            GlassPill(Icons.Rounded.Subtitles, "Subs") { openPanel = Panel.Subs }
+                            if (vm.hasEpisodes) {
+                                GlassPill(
+                                    Icons.AutoMirrored.Rounded.PlaylistPlay, "Episodes"
+                                ) { openPanel = Panel.Episodes }
+                            }
+                            // Side panels instead of DropdownMenus: dropdowns inside the scrolling pill row clipped and mispositioned.
+                            GlassPill(Icons.Rounded.Info, "Info") { openPanel = Panel.Info }
+                            GlassPill(Icons.Rounded.Speed, "${ui.speed}x") { openPanel = Panel.Speed }
+                            GlassPill(Icons.Rounded.AspectRatio, ui.fitMode.name) { openPanel = Panel.Fit }
+                            GlassPill(Icons.Rounded.Lock, "Lock") { vm.toggleLock() }
                         }
-                        // Side panels instead of DropdownMenus: dropdowns inside the scrolling pill row clipped and mispositioned.
-                        GlassPill(Icons.Rounded.Info, "Info") { openPanel = Panel.Info }
-                        GlassPill(Icons.Rounded.Speed, "${ui.speed}x") { openPanel = Panel.Speed }
-                        GlassPill(Icons.Rounded.AspectRatio, ui.fitMode.name) { openPanel = Panel.Fit }
-                        GlassPill(Icons.Rounded.Lock, "Lock") { vm.toggleLock() }
                     }
                 }
             }
