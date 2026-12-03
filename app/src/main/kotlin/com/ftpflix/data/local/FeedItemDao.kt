@@ -18,6 +18,12 @@ interface FeedItemDao {
     @Query("DELETE FROM feed_snapshot")
     suspend fun clear()
 
+    @Query("DELETE FROM feed_snapshot WHERE shelfId = :shelfId")
+    suspend fun deleteByShelf(shelfId: String)
+
+    @Query("SELECT COUNT(*) FROM feed_snapshot WHERE shelfId = :shelfId")
+    suspend fun countForShelf(shelfId: String): Int
+
     @Insert
     suspend fun insertAll(items: List<FeedItemEntity>)
 
@@ -25,6 +31,13 @@ interface FeedItemDao {
     @Transaction
     suspend fun replaceAll(items: List<FeedItemEntity>) {
         clear()
+        if (items.isNotEmpty()) insertAll(items)
+    }
+
+    /** Atomically replace a single shelf, leaving other shelves untouched. */
+    @Transaction
+    suspend fun replaceShelf(shelfId: String, items: List<FeedItemEntity>) {
+        deleteByShelf(shelfId)
         if (items.isNotEmpty()) insertAll(items)
     }
 }

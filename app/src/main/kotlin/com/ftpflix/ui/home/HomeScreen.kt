@@ -55,8 +55,7 @@ fun HomeScreen(
 
     ScrollRefreshRateHint(listState)
 
-    // Show skeletons during initial load or pull-to-refresh
-    val showSkeletons = (isLoading && shelves.isEmpty()) || isRefreshing
+    val showSkeletons = isLoading && shelves.isEmpty()
 
     // Hero runs under the status bar; glass header sits over it with a scrim.
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
