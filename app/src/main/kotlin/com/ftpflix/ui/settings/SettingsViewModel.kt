@@ -26,7 +26,7 @@ data class SettingsUi(
     val message: String? = null,
     /** Count badge for the "View Watch History" row. */
     val historyCount: Int = 0,
-    /** Stream source order (primary first) from Settings. */
+    /** Stream source order (highest priority first) from Settings. */
     val sourceOrder: List<StreamSource> = SourceSettingsStore.DEFAULT_ORDER,
     /** User-enabled stream sources. */
     val enabledSources: Set<StreamSource> = SourceSettingsStore.DEFAULT_ORDER.toSet(),
@@ -65,8 +65,8 @@ class SettingsViewModel @Inject constructor(
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SettingsUi())
 
-    fun setPrimary(source: StreamSource) {
-        viewModelScope.launch { sourceSettings.setPrimary(source) }
+    fun setOrder(order: List<StreamSource>) {
+        viewModelScope.launch { sourceSettings.setOrder(order) }
     }
 
     fun toggleSource(source: StreamSource, enabled: Boolean) {
