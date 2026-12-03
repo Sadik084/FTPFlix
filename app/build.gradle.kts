@@ -21,6 +21,11 @@ plugins {
     alias(libs.plugins.hilt)
 }
 
+ksp {
+    // Room schema export: required for AutoMigration.
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
 android {
     namespace = "com.ftpflix"
     compileSdk = 37

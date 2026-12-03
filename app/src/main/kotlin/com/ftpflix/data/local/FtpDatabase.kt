@@ -14,8 +14,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ResolvedStreamEntity::class,
         FeedItemEntity::class
     ],
-    version = 10,
-    exportSchema = false
+    version = 11,
+    exportSchema = true
 )
 abstract class FtpDatabase : RoomDatabase() {
     abstract fun cardDao(): CardDao
@@ -47,39 +47,11 @@ abstract class FtpDatabase : RoomDatabase() {
             }
         }
 
-        /** h5ai source removed; its listing cache is obsolete. */
-        val MIGRATION_5_6 = object : Migration(5, 6) {
+        /** history.streamHeaders/year: resume context (request headers + release year) for Continue Watching. */
+        val MIGRATION_10_11 = object : Migration(10, 11) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("DROP TABLE IF EXISTS listing_cache")
-            }
-        }
-
-        /** history.episodeLabel: series entries keep their episode metadata. */
-        val MIGRATION_6_7 = object : Migration(6, 7) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE history ADD COLUMN episodeLabel TEXT")
-            }
-        }
-
-        /** metadata_details.imdbId/numberOfSeasons: real IMDb ids for the RoarZone Emby source. */
-        val MIGRATION_7_8 = object : Migration(7, 8) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE metadata_details ADD COLUMN imdbId TEXT")
-                db.execSQL("ALTER TABLE metadata_details ADD COLUMN numberOfSeasons INTEGER")
-            }
-        }
-
-        /** metadata_details.ageRating: poster age-rating tags. */
-        val MIGRATION_8_9 = object : Migration(8, 9) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE metadata_details ADD COLUMN ageRating TEXT")
-            }
-        }
-
-        /** resolved_streams.headers: stream request headers. */
-        val MIGRATION_9_10 = object : Migration(9, 10) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE resolved_streams ADD COLUMN headers TEXT")
+                db.execSQL("ALTER TABLE history ADD COLUMN streamHeaders TEXT")
+                db.execSQL("ALTER TABLE history ADD COLUMN year INTEGER")
             }
         }
     }

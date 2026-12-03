@@ -213,14 +213,16 @@ fun AppNavHost(navController: NavHostController = rememberNavController()) {
                         onOpen = { (id, _, _, _, _, _, _, _, _) ->
                             navController.navigateDebounced(DetailsRoute(id.toRouteToken()))
                         },
-                        onOpenKey = { (mediaKey, _, title, posterUrl, streamUrl, _, _, _, episodeLabel) ->
+                        onOpenKey = { entity ->
                             navController.navigateDebounced(
                                 PlayerRoute(
-                                    mediaKey = streamUrl.toRouteToken(),
-                                    contentKey = mediaKey.toRouteToken(),
-                                    title = title,
-                                    posterUrl = posterUrl ?: "",
-                                    episodeLabel = episodeLabel.orEmpty(),
+                                    mediaKey = entity.streamUrl.toRouteToken(),
+                                    contentKey = entity.mediaKey.toRouteToken(),
+                                    title = entity.title,
+                                    posterUrl = entity.posterUrl ?: "",
+                                    episodeLabel = entity.episodeLabel.orEmpty(),
+                                    year = entity.year ?: 0,
+                                    headers = entity.streamHeaders ?: "",
                                 ),
                             )
                         },

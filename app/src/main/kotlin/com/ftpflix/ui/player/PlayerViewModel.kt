@@ -200,6 +200,8 @@ class PlayerViewModel @Inject constructor(
     private var altAttempts = 0
     @Volatile private var altInFlight = false
     @Volatile private var nextUpHidden = false
+    /** Monotonic token; bumped on each user-initiated load so stale fallback coroutines can't hijack a newer item. */
+    @Volatile private var loadGeneration = 0L
 
     // Bitrate sampling state ("stats for nerds").
     /** Bitrate declared by the container (Format.bitrate); fallback until a live estimate exists. */
@@ -305,11 +307,14 @@ class PlayerViewModel @Inject constructor(
                     retried = true
                     // Retry from the last known position, never from 0.
                     val pos = bestKnownPositionMs()
+                    val gen = loadGeneration
                     viewModelScope.launch {
+                        // Dismiss the retry if the user opened something else while we probed.
+                        if (gen != loadGeneration) return@launch
                         // Probe the current URL first; transient errors re-prepare the same item, never re-resolve.
                         val urlStillAlive = mediaKey?.let { httpProbe.headOk(it, streamHeaders) } == true
                         if (urlStillAlive) {
-                            retrySameItem(pos)
+                            if (gen == loadGeneration) retrySameItem(pos)
                             return@launch
                         }
                         // URL is dead: re-resolve once, with the year so the resolver's year gate stays engaged.
@@ -326,13 +331,15 @@ class PlayerViewModel @Inject constructor(
                         } catch (_: Exception) {
                             null
                         }
+                        if (gen != loadGeneration) return@launch
                         when {
                             // Accept a different URL only when it is the same movie.
                             fresh != null && fresh.url != mediaKey &&
                                 StreamMeta.sameMovieTitle(mediaKey, fresh.url) -> {
                                 mediaKey = fresh.url
+                                streamHeaders = fresh.headers
                                 retried = false
-                                playUrl(fresh.url, pos)
+                                playUrl(fresh.url, pos, fresh.headers)
                             }
                             // Same URL again: try another source.
                             fresh != null && fresh.url == mediaKey ->
@@ -381,11 +388,21 @@ class PlayerViewModel @Inject constructor(
     }
 
     private fun startPlayback(key: String, url: Uri) {
+        loadGeneration++
         resetVideoSize()
         lastKnownPositionMs = 0
         rejectedUrls.clear()
         altAttempts = 0
         altInFlight = false
+        // Fresh item: drop the previous item's codec/bitrate history.
+        declaredKbps = 0L
+        currentKbps = 0L
+        latestBandwidthBps = 0L
+        bitrateHistory.clear()
+        videoCodec = null
+        audioCodec = null
+        audioChannels = 0
+        containerMime = null
         applyRequestHeaders()
         _ui.update { it.copy(
             serverHost = url.host?.takeIf { h -> h.isNotBlank() },
@@ -520,7 +537,9 @@ class PlayerViewModel @Inject constructor(
                 streamUrl = key,
                 positionMs = position,
                 durationMs = duration,
-                episodeLabel = epLabel
+                episodeLabel = epLabel,
+                streamHeaders = runCatching { json.encodeToString(streamHeaders) }.getOrNull(),
+                year = displayYear,
             )
         }
     }
@@ -545,6 +564,7 @@ class PlayerViewModel @Inject constructor(
 
     /** Switches playback to another episode of the session's series. */
     fun playEpisode(index: Int) {
+        loadGeneration++
         val episodes = playbackSession.episodes
         if (index !in episodes.indices) return
         val ep = episodes[index]
@@ -568,6 +588,15 @@ class PlayerViewModel @Inject constructor(
         altInFlight = false
         mediaKey = ep.url
         lastKnownPositionMs = 0
+        // Fresh episode: drop the previous item's codec/bitrate history.
+        declaredKbps = 0L
+        currentKbps = 0L
+        latestBandwidthBps = 0L
+        bitrateHistory.clear()
+        videoCodec = null
+        audioCodec = null
+        audioChannels = 0
+        containerMime = null
         _ui.update {
             it.copy(title = currentEpisodeLabel(), error = null, notice = null, buffering = true)
         }
@@ -582,6 +611,7 @@ class PlayerViewModel @Inject constructor(
 
     // TMDB-only episode: find a stream, patch the session, then play.
     private fun resolveAndPlayEpisode(index: Int) {
+        loadGeneration++
         val ep = playbackSession.episodes.getOrNull(index) ?: return
         _ui.update {
             it.copy(title = currentEpisodeLabel(), error = null, notice = null, buffering = true)
@@ -738,6 +768,11 @@ class PlayerViewModel @Inject constructor(
         if (player.isPlaying) {
             player.pause()
             saveProgressNow()
+        } else if (player.playbackState == Player.STATE_ENDED) {
+            // At ENDED, play() alone is a no-op; restart from the beginning.
+            player.seekTo(0)
+            lastKnownPositionMs = 0
+            player.play()
         } else {
             player.play()
         }
@@ -781,13 +816,15 @@ class PlayerViewModel @Inject constructor(
         val tracks = player.currentTracks
         player.trackSelectionParameters = player.trackSelectionParameters
             .buildUpon()
-            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
             .apply {
+                    // Only touch audio overrides when the user actually picked an audio track;
+                    // subtitle-only selections must not reset a manual audio choice.
                     if (audioGroupIndex != null && audioTrackIndex != null &&
                         audioGroupIndex in tracks.groups.indices
                     ) {
                         val group = tracks.groups[audioGroupIndex]
                         if (audioTrackIndex in 0 until group.length) {
+                            clearOverridesOfType(C.TRACK_TYPE_AUDIO)
                             addOverride(
                                 androidx.media3.common.TrackSelectionOverride(
                                     group.mediaTrackGroup,
@@ -823,6 +860,7 @@ class PlayerViewModel @Inject constructor(
         _ui.update { it.copy(error = null, buffering = true) }
         retried = false
         if (player.currentMediaItem != null) {
+            if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
             player.prepare()
             player.playWhenReady = true
         } else {
@@ -830,10 +868,11 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
-    private fun playUrl(url: String, positionMs: Long) {
+    private fun playUrl(url: String, positionMs: Long, headers: Map<String, String> = streamHeaders) {
         resetVideoSize()
         lastKnownPositionMs = positionMs
-        applyRequestHeaders()
+        applyRequestHeaders(headers)
+        _ui.update { it.copy(error = null, notice = null) }
         player.setMediaItem(MediaItem.fromUri(url.toUri()))
         player.seekTo(positionMs)
         player.prepare()
@@ -872,6 +911,7 @@ class PlayerViewModel @Inject constructor(
         }
         viewModelScope.launch {
             try {
+                val gen = loadGeneration
                 val title = displayTitle.ifBlank { displayEpisodeLabel.ifBlank { "" } }
                 if (title.isBlank()) {
                     _ui.update {
@@ -884,7 +924,7 @@ class PlayerViewModel @Inject constructor(
                     return@launch
                 }
                 val meta = resolveMetadata()
-                val altUrl: String? = if (playbackSession.hasEpisodes) {
+                val alt = if (playbackSession.hasEpisodes) {
                     seriesResolver.alternateEpisode(
                         title = title,
                         year = displayYear,
@@ -894,16 +934,16 @@ class PlayerViewModel @Inject constructor(
                         episode = playbackSession.current()?.episode,
                         failedUrl = failed,
                         exclude = rejectedUrls,
-                    )?.url
+                    )?.let { it.url to it.headers }
                 } else {
                     streamResolver.resolveAlternate(
                         title = title,
                         year = displayYear,
                         imdbId = meta?.imdbId,
                         exclude = rejectedUrls,
-                    )?.url
+                    )?.let { it.url to it.headers }
                 }
-                if (altUrl == null) {
+                if (alt == null) {
                     _ui.update {
                         it.copy(
                             error = "No playable version found for this device.",
@@ -912,10 +952,14 @@ class PlayerViewModel @Inject constructor(
                         )
                     }
                 } else {
+                    // Another title started while we resolved; don't yank playback away from it.
+                    if (gen != loadGeneration) return@launch
+                    val (altUrl, altHeaders) = alt
                     mediaKey = altUrl
+                    streamHeaders = altHeaders
                     retried = false
                     _ui.update { it.copy(notice = null) }
-                    playUrl(altUrl, pos)
+                    playUrl(altUrl, pos, altHeaders)
                 }
             } catch (e: CancellationException) {
                 throw e

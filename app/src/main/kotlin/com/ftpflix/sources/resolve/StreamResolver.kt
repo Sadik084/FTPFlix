@@ -139,7 +139,7 @@ class StreamResolver @Inject constructor(
     ): ResolvedStream? {
         // Smaller encodes are often real H.264 even when the 1080p one is mislabeled HEVC.
         val lower = resolve(title, year, imdbId, tmdbId, force = true, preferredHeight = 720)
-        if (lower != null && lower.url !in exclude && httpProbe.headOk(lower.url)) {
+        if (lower != null && lower.url !in exclude && httpProbe.headOk(lower.url, lower.headers)) {
             Log.d(TAG, "resolveAlternate 720p '$title' -> ${lower.url}")
             return lower
         }
@@ -161,7 +161,7 @@ class StreamResolver @Inject constructor(
             }.awaitAll()
         }
         for ((s, hit) in results) {
-            if (hit != null && hit.url !in exclude && httpProbe.headOk(hit.url)) {
+            if (hit != null && hit.url !in exclude && httpProbe.headOk(hit.url, hit.headers)) {
                 Log.d(TAG, "resolveAlternate ${s.name} '$title' -> ${hit.url}")
                 return hit
             }

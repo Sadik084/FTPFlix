@@ -1094,18 +1094,19 @@ private fun EpisodesPanelContent(
             }
             Spacer(Modifier.height(Spacing.sm))
         }
+        // Keep the true index into the full episode list; with the same SxxEyy available from
+        // several sources, indexOfFirst would map every row to the first match.
+        val visibleEpisodes = episodes.mapIndexed { index, ep -> index to ep }
+            .filter { it.second.season == selectedSeason }
         LazyColumn(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             itemsIndexed(
-                episodes.filter { it.season == selectedSeason },
-                // TMDB-only rows share a blank url; key on season+episode too.
-                key = { _, ep -> "${ep.season}-${ep.episode}-${ep.url}" }
-            ) { _, ep ->
-                val idx = episodes.indexOfFirst {
-                    it.season == ep.season && it.episode == ep.episode && it.url == ep.url
-                }
+                visibleEpisodes,
+                // Unique per row: source variants differ by url; TMDB-only blank-url rows differ by index.
+                key = { _, (idx, ep) -> "$idx-${ep.season}-${ep.episode}-${ep.url}" }
+            ) { _, (idx, ep) ->
                 val dateIso = vm.episodeDateFor(ep)
                 val upcoming = vm.isEpisodeUpcoming(ep)
                 TrackRow(

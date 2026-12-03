@@ -22,7 +22,9 @@ class HistoryRepository @Inject constructor(
         streamUrl: String,
         positionMs: Long,
         durationMs: Long,
-        episodeLabel: String? = null
+        episodeLabel: String? = null,
+        streamHeaders: String? = null,
+        year: Int? = null
     ) {
         dao.save(
             HistoryEntity(
@@ -34,7 +36,9 @@ class HistoryRepository @Inject constructor(
                 positionMs = positionMs,
                 durationMs = durationMs,
                 lastPlayedAt = System.currentTimeMillis(),
-                episodeLabel = episodeLabel
+                episodeLabel = episodeLabel,
+                streamHeaders = streamHeaders,
+                year = year
             )
         )
     }
