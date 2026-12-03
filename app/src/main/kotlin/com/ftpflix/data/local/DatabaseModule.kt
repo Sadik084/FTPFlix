@@ -18,15 +18,10 @@ object DatabaseModule {
     fun provideDatabase(@ApplicationContext context: Context): FtpDatabase =
         Room.databaseBuilder(context, FtpDatabase::class.java, FtpDatabase.NAME)
             .addMigrations(
-                FtpDatabase.MIGRATION_4_5,
-                FtpDatabase.MIGRATION_5_6,
-                FtpDatabase.MIGRATION_6_7,
-                FtpDatabase.MIGRATION_7_8,
-                FtpDatabase.MIGRATION_8_9,
-                FtpDatabase.MIGRATION_9_10
+                FtpDatabase.MIGRATION_10_11
             )
-            // Pre-v4 schemas had no data worth keeping; v4+ upgrades preserve it.
-            .fallbackToDestructiveMigrationFrom(true, 1, 2, 3)
+            // v4–v9 fall back destructively once; v10+ upgrade via the migration above.
+            .fallbackToDestructiveMigrationFrom(true, 1, 2, 3, 4, 5, 6, 7, 8, 9)
             .build()
 
     @Provides

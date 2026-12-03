@@ -51,7 +51,11 @@ data class HistoryEntity(
     val durationMs: Long,
     val lastPlayedAt: Long,
     /** "S01E03 \u00b7 Name" for series entries; null for movies. */
-    val episodeLabel: String? = null
+    val episodeLabel: String? = null,
+    /** JSON-encoded stream request headers (same format as ResolvedStreamEntity.headers); null when none. */
+    val streamHeaders: String? = null,
+    /** Release year; keeps re-resolution on the right movie. */
+    val year: Int? = null
 ) {
     /** True when playback reached the end (Netflix-style watched state). */
     val isFinished: Boolean
