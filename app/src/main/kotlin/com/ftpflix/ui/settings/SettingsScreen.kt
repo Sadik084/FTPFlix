@@ -556,7 +556,7 @@ private fun ConfirmDialog(
 
 private fun updateStatusLine(update: com.ftpflix.update.AppUpdateState): String =
     when (update.status) {
-        AppUpdateStatus.IDLE -> "Check GitHub Releases for a newer version"
+        AppUpdateStatus.IDLE -> "Check for a newer version"
         AppUpdateStatus.CHECKING -> "Checking for updates…"
         AppUpdateStatus.UP_TO_DATE -> "You're on the latest version"
         AppUpdateStatus.AVAILABLE -> "v${update.latestVersion} is available to install"
