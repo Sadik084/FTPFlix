@@ -10,16 +10,11 @@ HDHUB_ADDON_URL=https://your-hdhub-addon-url
 # Hyper addon base URL (Stremio addon).
 HYPER_ADDON_URL=https://hyper.stravo.site/local
 
-# GitHub release source for in-app OTA updates.
-GITHUB_OWNER=your-github-username
-GITHUB_REPO=ftpflix
-
-# GitHub API base.
-GITHUB_RELEASE_API=https://api.github.com
-
-# Optional stable-variant overrides; defaults to GITHUB_OWNER / GITHUB_REPO above.
-#STABLE_GITHUB_OWNER=your-github-username
-#STABLE_GITHUB_REPO=ftpflix
+# In-app OTA update manifest (static JSON; avoids GitHub API rate limits).
+OTA_MANIFEST_URL=https://ftpflix.netlify.app/ota.json
 
 # Preferred OTA package for the stable variant: "auto" (default), "universal", or an ABI.
 #STABLE_OTA_PACKAGE=auto
+
+# Base URL prepended to APK file names when generating ota.json.
+#OTA_DOWNLOAD_BASE=https://github.com/Sadik084/FTPFlix/releases/latest/download

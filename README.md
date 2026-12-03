@@ -19,7 +19,7 @@ FTPFlix pulls a handful of openly available third-party sources into one Materia
 
 > [!TIP]
 > Not sure which one you need? Pick **universal**. The universal APK runs everywhere, but it's a larger download.
-> After installing, the app can update itself from **Settings → App Update**, which checks GitHub Releases.
+> After installing, the app can update itself from **Settings → App Update**, which checks the update manifest.
 
 ---
 
@@ -32,7 +32,7 @@ FTPFlix pulls a handful of openly available third-party sources into one Materia
 - **Continue Watching:** jump back into a movie or episode right where you stopped, with your progress saved on your device.
 - **Your library:** My List and watch history, all stored on your device.
 - **Source control:** turn sources on or off and set the primary and fallback order in Settings.
-- **In-app updates:** the app checks GitHub Releases and installs the APK that matches your device's ABI.
+- **In-app updates:** the app checks the update manifest and installs the APK that matches your device's ABI.
 - **No ads, no tracking, no account needed.**
 
 ---
@@ -88,6 +88,7 @@ cp local.properties.example local.properties   # then set your TMDB_API_KEY
 ./gradlew assembleDebug                        # debug build
 ./gradlew assembleStable                       # production APK (renamed automatically)
 ./gradlew prepareOtaApks                       # copy stable APKs into ota/ with publish-ready names
+./gradlew generateOtaManifest                  # build ota.json with per-ABI sizes (also copies APKs)
 ```
 
 You can also open the project in Android Studio and press **Run**.
@@ -105,10 +106,9 @@ Everything is set in `local.properties` (copy it from `local.properties.example`
 | `HYPER_ADDON_URL` | Base URL of the Hyper addon | `https://hyper.stravo.site/local` |
 | `CIRCLEFTP_API_BASE` | CircleFTP BDIX API | `http://new.circleftp.net:5000/api` |
 | `ROARZONE_BASE_URL` | RoarZone Emby server | `https://play.roarzone.net` |
-| `GITHUB_OWNER` / `GITHUB_REPO` | Where in-app updates are fetched from | `Sadik084` / `FTPFlix` |
-| `GITHUB_RELEASE_API` | GitHub API base URL | `https://api.github.com` |
+| `OTA_MANIFEST_URL` | Static JSON manifest used for in-app updates | `https://ftpflix.netlify.app/ota.json` |
+| `OTA_DOWNLOAD_BASE` | Base URL for APK downloads in the generated `ota.json` | `https://github.com/Sadik084/FTPFlix/releases/latest/download` |
 | `STABLE_OTA_PACKAGE` | Preferred APK for OTA in the stable variant (`auto`, `universal`, or an ABI) | `auto` |
-| `STABLE_GITHUB_OWNER` / `STABLE_GITHUB_REPO` | Stable OTA source override | inherit `GITHUB_OWNER` / `GITHUB_REPO` |
 
 Release signing is configured in `keystore.properties` (see `keystore.properties.example`).
 

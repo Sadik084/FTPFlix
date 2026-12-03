@@ -1,3 +1,4 @@
+import java.util.Locale
 import java.util.Properties
 
 // Git-ignored local configuration (see local.properties.example); falls back to
@@ -35,11 +36,9 @@ android {
         }
         buildConfigField("String", "TMDB_API_KEY", "\"${configValue("TMDB_API_KEY")}\"")
         buildConfigField("String", "HDHUB_ADDON_URL", "\"${configValue("HDHUB_ADDON_URL")}\"")
-        buildConfigField("String", "GITHUB_OWNER", "\"${configValue("GITHUB_OWNER")}\"")
-        buildConfigField("String", "GITHUB_REPO", "\"${configValue("GITHUB_REPO")}\"")
         buildConfigField(
-            "String", "GITHUB_RELEASE_API",
-            "\"${configValue("GITHUB_RELEASE_API", "https://api.github.com")}\""
+            "String", "OTA_MANIFEST_URL",
+            "\"${configValue("OTA_MANIFEST_URL", "https://ftpflix.netlify.app/ota.json")}\""
         )
         buildConfigField(
             "String", "PREFERRED_OTA_PACKAGE",
@@ -87,14 +86,6 @@ android {
             // APK would come out unsigned and Android would refuse to install it.
             signingConfig = signingConfigs.getByName("stable")
             buildConfigField(
-                "String", "GITHUB_OWNER",
-                "\"${configValue("STABLE_GITHUB_OWNER", configValue("GITHUB_OWNER"))}\""
-            )
-            buildConfigField(
-                "String", "GITHUB_REPO",
-                "\"${configValue("STABLE_GITHUB_REPO", configValue("GITHUB_REPO"))}\""
-            )
-            buildConfigField(
                 "String", "PREFERRED_OTA_PACKAGE",
                 "\"${configValue("STABLE_OTA_PACKAGE", "auto")}\""
             )
@@ -120,7 +111,7 @@ android {
         }
     }
 
-    // ABI split APKs plus a universal APK for side-loading; GitHub OTA picks the file matching the device ABI.
+    // ABI split APKs plus a universal APK for side-loading; the OTA manifest picks the file matching the device ABI.
     splits {
         abi {
             isEnable = true
@@ -234,5 +225,39 @@ tasks.register("prepareOtaApks") {
         src.listFiles { f -> f.isFile && f.extension == "apk" }?.forEach { apk ->
             apk.copyTo(File(dst, apk.name), overwrite = true)
         }
+    }
+}
+
+// Generates ota.json from the stable OTA APKs, filling in the size of each.
+tasks.register("generateOtaManifest") {
+    dependsOn("prepareOtaApks")
+    doLast {
+        val otaDir = apkOutputRoot.dir("outputs/apk/stable/ota").get().asFile
+        val downloadBase = configValue(
+            "OTA_DOWNLOAD_BASE",
+            "https://github.com/Sadik084/FTPFlix/releases/latest/download"
+        )
+        val versionTag = "v" + (android.defaultConfig.versionName ?: "0.0.0").removePrefix("v")
+        val assets = listOf(
+            "arm64-v8a" to "FTPFlix-arm64-v8a.apk",
+            "armeabi-v7a" to "FTPFlix-armeabi-v7a.apk",
+            "universal" to "FTPFlix-universal.apk",
+            "x86_64" to "FTPFlix-x86_64.apk"
+        ).map { (arch, fileName) ->
+            val apk = File(otaDir, fileName)
+            check(apk.exists()) { "Missing OTA APK '$fileName' in $otaDir; run assembleStable first." }
+            val sizeMb = apk.length() / 1024.0 / 1024.0
+            mapOf(
+                "architecture" to arch,
+                "file_name" to fileName,
+                "size" to String.format(Locale.US, "%.2f MB", sizeMb),
+                "link" to "$downloadBase/$fileName"
+            )
+        }
+        val manifest = mapOf("version" to versionTag, "assets" to assets)
+        val json = groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(manifest))
+        val out = File(otaDir, "ota.json")
+        out.writeText(json + "\n")
+        println("Generated ${out.absolutePath}")
     }
 }

@@ -51,36 +51,31 @@ data class AppUpdateState(
 }
 
 @Serializable
-data class GitHubRelease(
-    @SerialName("tag_name") val tagName: String = "",
-    val name: String? = null,
-    val body: String? = null,
-    val assets: List<GitHubAsset> = emptyList(),
+data class OtaManifest(
+    val version: String = "",
+    val assets: List<OtaAsset> = emptyList(),
 ) {
     /** Picks the APK: preferred package, then ABI, then universal, then any. */
-    fun apkAsset(abi: String? = null, preferred: String? = null): GitHubAsset? {
-        val apks = assets.filter { (name, _, _, contentType) ->
-            name.endsWith(".apk", ignoreCase = true) &&
-                (contentType.isBlank() || contentType.contains("android", ignoreCase = true))
-        }
+    fun pickAsset(abi: String? = null, preferred: String? = null): OtaAsset? {
+        val apks = assets.filter { it.link.isNotBlank() && it.fileName.endsWith(".apk", ignoreCase = true) }
         preferred?.let { p ->
-            apks.firstOrNull { it.name.contains(p, ignoreCase = true) }
+            apks.firstOrNull { it.architecture.contains(p, ignoreCase = true) }
         }?.let { return it }
-        abi?.let { a -> apks.firstOrNull { it.name.contains(a, ignoreCase = true) } }?.let { return it }
-        apks.firstOrNull { it.name.contains("universal", ignoreCase = true) }?.let { return it }
+        abi?.let { a -> apks.firstOrNull { it.architecture.contains(a, ignoreCase = true) } }?.let { return it }
+        apks.firstOrNull { it.architecture.contains("universal", ignoreCase = true) }?.let { return it }
         return apks.firstOrNull()
     }
 }
 
 @Serializable
-data class GitHubAsset(
-    val name: String = "",
-    val size: Long = 0,
-    @SerialName("browser_download_url") val browserDownloadUrl: String = "",
-    @SerialName("content_type") val contentType: String = "",
+data class OtaAsset(
+    val architecture: String = "",
+    @SerialName("file_name") val fileName: String = "",
+    val size: String = "",
+    val link: String = "",
 )
 
-// GitHub Releases OTA updater: check, download via DownloadManager, verify, install.
+// Static manifest OTA updater: check, download via DownloadManager, verify, install.
 @Singleton
 class AppUpdateManager @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -108,23 +103,23 @@ class AppUpdateManager @Inject constructor(
             AppUpdateStatus.INSTALLING
         )
 
-    /** Checks GitHub for a newer release; also resumes/cleans up any pending download. */
+    /** Checks the manifest for a newer release; also resumes/cleans up any pending download. */
     fun check(auto: Boolean = false) {
         if (_state.value.status in setOf(
                 AppUpdateStatus.CHECKING, AppUpdateStatus.DOWNLOADING, AppUpdateStatus.INSTALLING
             )
         ) return
         if (auto && ((!isBusy) && (_state.value.status != AppUpdateStatus.IDLE))) return
-        if (BuildConfig.GITHUB_OWNER.isBlank() || BuildConfig.GITHUB_REPO.isBlank()) {
+        if (BuildConfig.OTA_MANIFEST_URL.isBlank()) {
             _state.update { it.copy(status = AppUpdateStatus.ERROR, message = "Update source is not configured.") }
             return
         }
         _state.update { it.copy(status = AppUpdateStatus.CHECKING, message = null) }
         scope.launch {
             resumePendingDownload()
-            val release = fetchLatestRelease()
-            release.fold(
-                onSuccess = ::onReleaseChecked,
+            val manifest = fetchLatestManifest()
+            manifest.fold(
+                onSuccess = ::onManifestChecked,
             ) { e ->
                 if (!isBusy) {
                     _state.update {
@@ -256,33 +251,17 @@ class AppUpdateManager @Inject constructor(
     private fun preferredOtaPackage(): String? =
         BuildConfig.PREFERRED_OTA_PACKAGE.takeIf { it.isNotBlank() && it != "auto" }
 
-    private suspend fun fetchLatestRelease(): Result<GitHubRelease> = withContext(Dispatchers.IO) {
+    private suspend fun fetchLatestManifest(): Result<OtaManifest> = withContext(Dispatchers.IO) {
         try {
-            val url = "${BuildConfig.GITHUB_RELEASE_API}/repos/${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO}/releases/latest"
-            val request = Request.Builder().url(url)
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-                .header("User-Agent", USER_AGENT)
-                .build()
+            val request = Request.Builder().url(BuildConfig.OTA_MANIFEST_URL).build()
             val body = okHttp.newCall(request).execute().use { resp ->
                 when {
-                    resp.code == 404 -> throw IOException("Update repository was not found.")
-                    resp.code == 403 -> {
-                        val remaining = resp.header("X-RateLimit-Remaining")
-                        val retryAfter = resp.header("Retry-After")
-                        if (remaining == "0") {
-                            throw IOException(
-                                "GitHub rate limit reached. Try again in ${retryAfter ?: "a few"} minutes."
-                            )
-                        } else {
-                            throw IOException("Update server rejected the request (403).")
-                        }
-                    }
+                    resp.code == 404 -> throw IOException("The update manifest was not found.")
                     !resp.isSuccessful -> throw IOException("Update server error (${resp.code}).")
                     else -> resp.body.string()
                 }
             }
-            Result.success(json.decodeFromString<GitHubRelease>(body))
+            Result.success(json.decodeFromString<OtaManifest>(body))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -290,19 +269,22 @@ class AppUpdateManager @Inject constructor(
         }
     }
 
-    private fun onReleaseChecked(release: GitHubRelease) {
-        val apk = release.apkAsset(currentAbi(), preferredOtaPackage())
-        val latest = parseVersion(release.tagName)
+    private fun onManifestChecked(manifest: OtaManifest) {
+        val apk = manifest.pickAsset(currentAbi(), preferredOtaPackage())
+        val latest = parseVersion(manifest.version)
         val current = parseVersion(BuildConfig.VERSION_NAME) ?: listOf(0)
+        // UI templates add the "v" prefix, so keep the stored version free of it.
+        val versionLabel = manifest.version.trim().removePrefix("v").removePrefix("V")
+        val sizeBytes = if (apk == null) 0L else parseSizeBytes(apk.size)
         when {
             latest == null -> if (!isBusy) {
                 _state.update {
-                    it.copy(status = AppUpdateStatus.ERROR, message = "Release tag '${release.tagName}' is not a valid version.")
+                    it.copy(status = AppUpdateStatus.ERROR, message = "Release version '${manifest.version}' is not valid.")
                 }
             }
-            apk == null || apk.browserDownloadUrl.isBlank() -> if (!isBusy) {
+            apk == null -> if (!isBusy) {
                 _state.update {
-                    it.copy(status = AppUpdateStatus.ERROR, message = "The latest release has no APK file.")
+                    it.copy(status = AppUpdateStatus.ERROR, message = "The update manifest has no APK for this device.")
                 }
             }
             compareVersions(latest, current) <= 0 -> {
@@ -313,9 +295,8 @@ class AppUpdateManager @Inject constructor(
                     _state.update {
                         it.copy(
                             status = AppUpdateStatus.UP_TO_DATE,
-                            latestVersion = release.tagName,
-                            releaseNotes = release.body?.takeIf { n -> n.isNotBlank() },
-                            downloadSizeBytes = apk.size,
+                            latestVersion = versionLabel,
+                            downloadSizeBytes = sizeBytes,
                             downloadedBytes = 0,
                             message = null
                         )
@@ -323,21 +304,15 @@ class AppUpdateManager @Inject constructor(
                 }
             }
             else -> {
-                releaseUrl = apk.browserDownloadUrl
-                val notes = release.body?.takeIf { n -> n.isNotBlank() }
+                releaseUrl = apk.link
                 _state.update {
                     when (it.status) {
-                        AppUpdateStatus.DOWNLOADING -> it.copy(
-                            latestVersion = release.tagName, releaseNotes = notes, downloadSizeBytes = apk.size
-                        )
-                        AppUpdateStatus.READY_TO_INSTALL, AppUpdateStatus.NEEDS_INSTALL_PERMISSION -> it.copy(
-                            releaseNotes = notes, downloadSizeBytes = apk.size
-                        )
+                        AppUpdateStatus.DOWNLOADING -> it.copy(latestVersion = versionLabel, downloadSizeBytes = sizeBytes)
+                        AppUpdateStatus.READY_TO_INSTALL, AppUpdateStatus.NEEDS_INSTALL_PERMISSION -> it.copy(downloadSizeBytes = sizeBytes)
                         else -> it.copy(
                             status = AppUpdateStatus.AVAILABLE,
-                            latestVersion = release.tagName,
-                            releaseNotes = notes,
-                            downloadSizeBytes = apk.size,
+                            latestVersion = versionLabel,
+                            downloadSizeBytes = sizeBytes,
                             downloadedBytes = 0,
                             message = null
                         )
@@ -456,7 +431,7 @@ class AppUpdateManager @Inject constructor(
                     _state.update {
                         it.copy(
                             status = AppUpdateStatus.READY_TO_INSTALL,
-                            latestVersion = prefs.getString(KEY_VERSION, null),
+                            latestVersion = prefs.getString(KEY_VERSION, null)?.removePrefix("v")?.removePrefix("V"),
                             downloadedBytes = file.length(),
                             message = null
                         )
@@ -472,7 +447,7 @@ class AppUpdateManager @Inject constructor(
                 _state.update {
                     it.copy(
                         status = AppUpdateStatus.DOWNLOADING,
-                        latestVersion = prefs.getString(KEY_VERSION, null)
+                        latestVersion = prefs.getString(KEY_VERSION, null)?.removePrefix("v")?.removePrefix("V")
                     )
                 }
                 startPolling()
@@ -504,9 +479,6 @@ class AppUpdateManager @Inject constructor(
         const val APK_MIME = "application/vnd.android.package-archive"
         private val POLL_INTERVAL = 500.milliseconds
         const val MIN_APK_BYTES = 1024L * 1024
-        const val GITHUB_API_VERSION = "2022-11-28"
-        const val USER_AGENT =
-            "FTPFlix/android ${BuildConfig.VERSION_NAME} (${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO})"
         val ZIP_MAGIC = byteArrayOf(0x50, 0x4B, 0x03, 0x04)
 
         const val KEY_DOWNLOAD_ID = "download_id"
@@ -514,6 +486,22 @@ class AppUpdateManager @Inject constructor(
         const val KEY_URL = "url"
     }
 }
+
+/** Parses a human-readable size like "4.97 MB" into bytes; 0 when unparseable. */
+internal fun parseSizeBytes(size: String): Long {
+    if (size.isBlank()) return 0L
+    val match = SIZE_REGEX.find(size.trim()) ?: return 0L
+    val value = match.groupValues[1].toDoubleOrNull() ?: return 0L
+    val multiplier = when (match.groupValues[2].uppercase()) {
+        "KB" -> 1024L
+        "MB" -> 1024L * 1024
+        "GB" -> 1024L * 1024 * 1024
+        else -> 1L
+    }
+    return (value * multiplier).toLong()
+}
+
+private val SIZE_REGEX = Regex("""([\d.]+)\s*(KB|MB|GB)?""", RegexOption.IGNORE_CASE)
 
 /** Parses "v1.2.3" / "1.2" into numeric segments; null when the tag is not a plain semver. */
 internal fun parseVersion(tag: String): List<Int>? {
