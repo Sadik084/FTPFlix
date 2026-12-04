@@ -11,6 +11,7 @@ import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
 import com.ftpflix.core.config.AgeRatingStore
 import com.ftpflix.core.config.SourceHealthStore
+import com.ftpflix.core.playback.SpoolRegistry
 import com.ftpflix.work.LibraryScanWorker
 import dagger.hilt.android.HiltAndroidApp
 import kotlinx.coroutines.CoroutineScope
@@ -33,6 +34,7 @@ class FtpFlixApp : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
+        SpoolRegistry.sweepOrphans(cacheDir)
         // First launch pings sources and persists verdict; later launches just read flags.
         appScope.launch { sourceHealth.ensureChecked() }
         appScope.launch { ageRatingStore.warmup() }
