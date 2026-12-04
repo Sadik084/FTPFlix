@@ -4,6 +4,9 @@ import android.util.Log
 import com.ftpflix.core.util.formatBytes
 import com.ftpflix.sources.HttpProbe
 import com.ftpflix.sources.resolve.ResolvedStream
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration.Companion.seconds
 import javax.inject.Inject
@@ -70,12 +73,22 @@ class HdHubResolver @Inject constructor(
         }
 
         val target = preferredHeight ?: DEFAULT_AUTO_HEIGHT
-        // Closest tier to the requested height, friendlier codec first, then higher res.
-        val (chosenUrl, chosenHeight, chosenVideoSize, _) = usable.minWith(
+        // Prefer closest height, x264, then PixelDrain.
+        val ranked = usable.sortedWith(
             compareBy<Usable> { it.distanceTo(target) }
                 .thenByDescending(Usable::friendly)
+                .thenByDescending(Usable::preferPixeldrain)
                 .thenByDescending(Usable::height),
         )
+
+        // Skip dead links; pick the first that answers.
+        val alive = coroutineScope {
+            ranked.map { candidate ->
+                async { candidate to (withTimeoutOrNull(PROBE_TIMEOUT_MS.seconds) { httpProbe.canOpen(candidate.url) } == true) }
+            }.awaitAll().toMap()
+        }
+        val chosen = ranked.firstOrNull { alive[it] == true } ?: ranked.first()
+        val (chosenUrl, chosenHeight, chosenVideoSize, _) = chosen
 
         val sizeDisplay = chosenVideoSize?.let { formatBytes(it) }
             ?: withTimeoutOrNull(3.seconds) { httpProbe.contentLength(chosenUrl) }
@@ -91,7 +104,7 @@ class HdHubResolver @Inject constructor(
         val videoSize: Long?,
         // True when the encode is H.264/AVC (x264), safe for hardware decoders.
         val friendly: Boolean,
-    )
+    ) { val preferPixeldrain: Boolean get() = url.contains(PIXELDRAIN_HOST) }
 
     private fun Usable.distanceTo(target: Int): Int = kotlin.math.abs(height - target)
 
@@ -121,8 +134,10 @@ class HdHubResolver @Inject constructor(
     companion object {
         private const val TAG = "HdHubResolver"
         private const val FETCH_TIMEOUT_MS = 12L
+        private const val PROBE_TIMEOUT_MS = 3L
         // Hosts that serve download pages/bundles rather than streamable video.
-        private val BLOCKED_HOSTS = listOf("hubcloud.ist", "pixeldrain.dev")
+        private val BLOCKED_HOSTS = listOf("hubcloud.ist")
+        private const val PIXELDRAIN_HOST = "pixeldrain.dev"
         private val ARCHIVE_EXT = Regex("""(?i)\.(zip|rar|7z|tar|gz|bz2|xz)$""")
         /** "Auto" quality targets 1080p (falls to the nearest tier when absent). */
         private const val DEFAULT_AUTO_HEIGHT = 1080
