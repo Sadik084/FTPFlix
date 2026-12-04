@@ -344,7 +344,7 @@ fun PlayerScreen(
         // Sliders appear ONLY while actively dragging (plus a short linger), not whenever controls are visible.
         val showSliders = !ui.locked && gestureHud != null
         AnimatedVisibility(
-            visible = showSliders,
+            visible = showSliders && gestureHud?.isBrightness == true,
             enter = fadeIn(tween(150)) + slideInHorizontally { if (gestureHud?.isBrightness == true) -it / 4 else it / 4 },
             exit = fadeOut(tween(220)),
             modifier = Modifier.align(Alignment.CenterStart)
@@ -356,7 +356,7 @@ fun PlayerScreen(
             )
         }
         AnimatedVisibility(
-            visible = showSliders,
+            visible = showSliders && gestureHud?.isBrightness == false,
             enter = fadeIn(tween(150)) + slideInHorizontally { if (gestureHud?.isBrightness == false) it / 4 else -it / 4 },
             exit = fadeOut(tween(220)),
             modifier = Modifier.align(Alignment.CenterEnd)
