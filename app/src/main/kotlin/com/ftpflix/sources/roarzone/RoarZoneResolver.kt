@@ -1,12 +1,9 @@
 package com.ftpflix.sources.roarzone
 
 import android.util.Log
-import com.ftpflix.sources.HttpProbe
 import com.ftpflix.sources.resolve.EpisodeStream
 import com.ftpflix.sources.resolve.ResolvedStream
 import com.ftpflix.util.TitleMatchingUtils
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.time.Duration.Companion.seconds
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -14,7 +11,6 @@ import javax.inject.Singleton
 @Singleton
 class RoarZoneResolver @Inject constructor(
     private val api: RoarZoneApi,
-    private val httpProbe: HttpProbe,
 ) {
     private val resolutionRegex = Regex("""\b(2160|1440|1080|720|576|480)p\b""")
 
@@ -41,16 +37,15 @@ class RoarZoneResolver @Inject constructor(
         val token = api.currentToken() ?: return null
         var best: Pair<String, Int>? = null
         for (item in candidates) {
-            val url = api.streamUrl(item.id!!, token)
+            val url = api.hlsUrl(item.id!!, token) ?: continue
             val score = movieScore(title, item, preferredHeight)
             if (score <= 0) continue
             if ((best == null) || (score > best.second)) best = url to score
         }
         val (winnerUrl, winnerScore) = best ?: return null
 
-        val sizeDisplay = probeSize(winnerUrl)
         Log.d(TAG, "RoarZone resolved '$title' -> $winnerUrl (score=$winnerScore)")
-        return ResolvedStream(winnerUrl, RoarZoneApi.HOST_LABEL, sizeDisplay)
+        return ResolvedStream(winnerUrl, RoarZoneApi.HOST_LABEL, sizeDisplay = "")
     }
 
     // Season sweep; stops at the first empty season.
@@ -81,8 +76,9 @@ class RoarZoneResolver @Inject constructor(
                 val epNum = ep.indexNumber ?: continue
                 // The addon requires MediaSources to be present before offering a stream.
                 if (ep.mediaSources.isEmpty()) continue
+                val url = api.hlsUrl(id, token) ?: continue
                 episodes += EpisodeStream(
-                    url = api.streamUrl(id, token),
+                    url = url,
                     host = RoarZoneApi.HOST_LABEL,
                     title = ep.name.orEmpty(),
                     season = ep.parentIndexNumber ?: season,
@@ -153,12 +149,6 @@ class RoarZoneResolver @Inject constructor(
             else -> 10
         }
         return score
-    }
-
-    // Best-effort content-length probe for the display size.
-    private suspend fun probeSize(url: String): String {
-        val size = withTimeoutOrNull(3.seconds) { httpProbe.contentLength(url) }
-        return size?.let { com.ftpflix.core.util.formatBytes(it) } ?: ""
     }
 
     companion object {
