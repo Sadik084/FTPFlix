@@ -30,6 +30,11 @@ data class EmbyAuthResponse(
 )
 
 @Serializable
+data class EmbyPlaybackInfoResponse(
+    @SerialName("PlaySessionId") val playSessionId: String? = null,
+)
+
+@Serializable
 data class EmbyItemsResponse(
     @SerialName("Items") val items: List<EmbyItem> = emptyList()
 )
@@ -126,8 +131,33 @@ class RoarZoneApi @Inject constructor(
     suspend fun episodes(seriesId: String, season: Int): List<EmbyItem> =
         decodeItems("/emby/Shows/$seriesId/Episodes?Season=$season&Fields=MediaSources,Path")
 
+    // Direct file stream (fast, but Matroska is not seekable in Media3 over HTTP).
     fun streamUrl(itemId: String, token: String): String =
         "$EMBY_BASE/emby/Videos/$itemId/stream?Static=true&api_key=$token"
+
+    // HLS master playlist: segment-based, so seeking always works.
+    suspend fun hlsUrl(itemId: String, token: String): String? {
+        val playSessionId = playbackSessionId(itemId, token) ?: return null
+        return "$EMBY_BASE/emby/Videos/$itemId/master.m3u8" +
+            "?api_key=$token&MediaSourceId=mediasource_$itemId" +
+            "&DeviceId=$deviceId&PlaySessionId=$playSessionId"
+    }
+
+    private suspend fun playbackSessionId(itemId: String, token: String): String? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                client.newCall(
+                    Request.Builder()
+                        .url("$EMBY_BASE/emby/Items/$itemId/PlaybackInfo?api_key=$token")
+                        .header("X-Emby-Authorization", authHeader())
+                        .post("{}".toRequestBody("application/json".toMediaType()))
+                        .build()
+                ).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    json.decodeFromString<EmbyPlaybackInfoResponse>(resp.body.string()).playSessionId
+                }
+            }.getOrNull()
+        }
 
     // GET with token; re-auth once on failure (revoked token) and retry.
     private suspend fun decodeItems(path: String): List<EmbyItem> {
