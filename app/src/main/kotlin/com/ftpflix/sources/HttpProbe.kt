@@ -26,6 +26,18 @@ class HttpProbe @Inject constructor(okHttp: OkHttpClient) {
             }.getOrDefault(defaultValue = false)
         }
 
+    /** Range-GET liveness; some hosts (presigned) reject HEAD. */
+    suspend fun canOpen(url: String, headers: Map<String, String> = emptyMap()): Boolean =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder().url(url).header("Range", "bytes=0-0")
+                headers.forEach { (k, v) -> req.header(k, v) }
+                client.newCall(req.build()).execute().use { resp ->
+                    resp.isSuccessful || resp.code == 206
+                }
+            }.getOrDefault(defaultValue = false)
+        }
+
     /** Content-Length of a direct media URL, or null when unavailable. */
     suspend fun contentLength(url: String, headers: Map<String, String> = emptyMap()): Long? =
         withContext(Dispatchers.IO) {
