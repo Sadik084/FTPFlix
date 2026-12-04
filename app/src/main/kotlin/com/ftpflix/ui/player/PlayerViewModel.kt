@@ -2,6 +2,7 @@ package com.ftpflix.ui.player
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.net.toUri
 import androidx.compose.runtime.Immutable
@@ -14,9 +15,12 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.analytics.AnalyticsListener
-import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.datasource.HttpDataSource
+import com.ftpflix.core.playback.PlayerFactory
+import com.ftpflix.core.playback.RangeProbe
+import com.ftpflix.core.playback.ResilientDataSourceFactory
+import com.ftpflix.core.playback.SpoolRegistry
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -34,6 +38,7 @@ import com.ftpflix.sources.resolve.StreamResolver
 import com.ftpflix.sources.resolve.withTmdbSeasons
 import com.ftpflix.ui.components.isUpcoming
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import com.ftpflix.ui.navigation.PlayerRoute
 import androidx.navigation.toRoute
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -53,6 +58,8 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 
 @Immutable
@@ -110,6 +117,7 @@ class PlayerViewModel @Inject constructor(
     private val seriesResolver: SeriesResolver,
     private val metadataRepo: MetadataRepository,
     private val httpProbe: HttpProbe,
+    okHttp: OkHttpClient,
     private val playbackSession: PlaybackSession,
     private val playbackSettings: PlaybackSettings,
     savedState: SavedStateHandle,
@@ -127,21 +135,22 @@ class PlayerViewModel @Inject constructor(
 
     // Long read timeout: large direct streams can delay before the first byte.
     private val httpDataSourceFactory = DefaultHttpDataSource.Factory()
-        .setConnectTimeoutMs(15_000)
+        .setConnectTimeoutMs(8_000)
         .setReadTimeoutMs(READ_TIMEOUT_MS)
         .setAllowCrossProtocolRedirects(true)
 
-    private val dataSourceFactory = DefaultDataSource.Factory(ctx, httpDataSourceFactory)
+    private val resilientDataSourceFactory = ResilientDataSourceFactory(ctx, httpDataSourceFactory, okHttp)
+
+    private val probeClient = okHttp.newBuilder()
+        .connectTimeout(1500, TimeUnit.MILLISECONDS)
+        .readTimeout(1500, TimeUnit.MILLISECONDS)
+        .build()
 
     private val json = Json { ignoreUnknownKeys = true }
 
     val player: ExoPlayer = ExoPlayer.Builder(ctx, renderersFactory)
-        .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-        .setLoadControl(
-            DefaultLoadControl.Builder()
-                .setBufferDurationsMs(50_000, 250_000, 2_500, 5_000)
-                .build(),
-        )
+        .setMediaSourceFactory(DefaultMediaSourceFactory(resilientDataSourceFactory))
+        .setLoadControl(PlayerFactory.loadControl())
         .build()
 
     init {
@@ -152,6 +161,10 @@ class PlayerViewModel @Inject constructor(
             .build()
         // Fit modes size the surface; the renderer just fills it (V3).
         player.videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
+        // Cap source resolution so high-bitrate MKVs stay within low-end buffers.
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setMaxVideoSize(MAX_VIDEO_WIDTH, MAX_VIDEO_HEIGHT)
+            .build()
 
         // The bandwidth meter feeds the stats graph's bitrate sparkline.
         player.addAnalyticsListener(
@@ -197,9 +210,11 @@ class PlayerViewModel @Inject constructor(
     private var streamHeaders: Map<String, String> = emptyMap()
     private var retried = false
     private val rejectedUrls = mutableSetOf<String>()
+    private val rejectedHosts = mutableSetOf<String>()
     private var altAttempts = 0
     @Volatile private var altInFlight = false
     @Volatile private var nextUpHidden = false
+    @Volatile private var everStarted = false
     /** Monotonic token; bumped on each user-initiated load so stale fallback coroutines can't hijack a newer item. */
     @Volatile private var loadGeneration = 0L
 
@@ -257,7 +272,10 @@ class PlayerViewModel @Inject constructor(
         player.addListener(
             object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_READY) retried = false
+                if (state == Player.STATE_READY) {
+                    retried = false
+                    everStarted = true
+                }
                 _ui.update {
                     it.copy(buffering = (state == Player.STATE_BUFFERING || state == Player.STATE_IDLE))
                 }
@@ -305,6 +323,19 @@ class PlayerViewModel @Inject constructor(
                 }
                 if (!retried) {
                     retried = true
+                    // A 4xx answer means the URL itself is dead; don't trust HEAD or replay it.
+                    if (isDeadUrl(error)) {
+                        tryAlternateSource(bestKnownPositionMs(), notice = SOURCE_RETRY_NOTICE)
+                        return
+                    }
+                    // A one-off timeout on the first load usually means the host is not sending bytes.
+                    if (!everStarted &&
+                        (error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                            error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT)
+                    ) {
+                        tryAlternateSource(bestKnownPositionMs(), notice = SOURCE_STALL_NOTICE)
+                        return
+                    }
                     // Retry from the last known position, never from 0.
                     val pos = bestKnownPositionMs()
                     val gen = loadGeneration
@@ -360,6 +391,29 @@ class PlayerViewModel @Inject constructor(
             }
         })
 
+        // Switch sources when buffering makes no byte progress for a while.
+        viewModelScope.launch {
+            var stallSinceMs = -1L
+            while (isActive) {
+                delay(1_000)
+                if (everStarted ||
+                    (player.playbackState != Player.STATE_BUFFERING && player.playbackState != Player.STATE_IDLE) ||
+                    altInFlight || latestBandwidthBps > 0L
+                ) {
+                    stallSinceMs = -1L
+                    continue
+                }
+                if (stallSinceMs < 0) {
+                    stallSinceMs = SystemClock.elapsedRealtime()
+                    Log.i(TAG, "stall: buffering without bytes; will switch after ${STALL_SWITCH_MS}ms")
+                } else if (SystemClock.elapsedRealtime() - stallSinceMs >= STALL_SWITCH_MS) {
+                    Log.i(TAG, "stall: switching source after ${STALL_SWITCH_MS}ms")
+                    stallSinceMs = -1L
+                    tryAlternateSource(bestKnownPositionMs(), notice = SOURCE_STALL_NOTICE)
+                }
+            }
+        }
+
         startProgressSaving()
         startStatsSampling()
 
@@ -391,7 +445,9 @@ class PlayerViewModel @Inject constructor(
         loadGeneration++
         resetVideoSize()
         lastKnownPositionMs = 0
+        everStarted = false
         rejectedUrls.clear()
+        rejectedHosts.clear()
         altAttempts = 0
         altInFlight = false
         // Fresh item: drop the previous item's codec/bitrate history.
@@ -410,9 +466,15 @@ class PlayerViewModel @Inject constructor(
         ) }
         player.setMediaItem(MediaItem.fromUri(url))
         viewModelScope.launch {
-            // Best-effort file size for the Info panel (never blocks playback).
-            val size = runCatching { httpProbe.contentLength(key, streamHeaders) }.getOrNull()
-            _ui.update { it.copy(fileSizeBytes = size ?: 0L) }
+            // Size probe runs concurrently; the dead-URL check reuses the warmup status.
+            val size = async(Dispatchers.IO) {
+                runCatching { httpProbe.contentLength(key, streamHeaders) }.getOrNull()
+            }
+            RangeProbe.warmup(probeClient, key, streamHeaders)
+            if (redirectIfDeadUrl(key)) return@launch
+            val length = size.await()
+            resilientDataSourceFactory.noteLength(key, length ?: 0L)
+            _ui.update { it.copy(fileSizeBytes = length ?: 0L) }
             val content = contentKey.ifBlank { key }
             history.get(content)?.takeIf { it.streamUrl == key }?.let { saved ->
                 // Finished items restart from the beginning (rewatch); partially watched ones resume where they stopped.
@@ -584,10 +646,12 @@ class PlayerViewModel @Inject constructor(
         _showNextUp.value = false
         retried = false
         rejectedUrls.clear()
+        rejectedHosts.clear()
         altAttempts = 0
         altInFlight = false
         mediaKey = ep.url
         lastKnownPositionMs = 0
+        everStarted = false
         // Fresh episode: drop the previous item's codec/bitrate history.
         declaredKbps = 0L
         currentKbps = 0L
@@ -598,11 +662,20 @@ class PlayerViewModel @Inject constructor(
         audioChannels = 0
         containerMime = null
         _ui.update {
-            it.copy(title = currentEpisodeLabel(), error = null, notice = null, buffering = true)
+            it.copy(
+                title = currentEpisodeLabel(),
+                error = null,
+                notice = null,
+                buffering = true,
+                serverHost = ep.url.toUri().host?.takeIf { h -> h.isNotBlank() },
+                fileSizeBytes = 0L,
+            )
         }
         resetVideoSize()
         viewModelScope.launch {
             applyRequestHeaders(ep.headers)
+            RangeProbe.warmup(probeClient, ep.url, ep.headers)
+            if (redirectIfDeadUrl(ep.url)) return@launch
             player.setMediaItem(MediaItem.fromUri(ep.url.toUri()))
             player.prepare()
             player.playWhenReady = true
@@ -614,7 +687,14 @@ class PlayerViewModel @Inject constructor(
         loadGeneration++
         val ep = playbackSession.episodes.getOrNull(index) ?: return
         _ui.update {
-            it.copy(title = currentEpisodeLabel(), error = null, notice = null, buffering = true)
+            it.copy(
+                title = currentEpisodeLabel(),
+                error = null,
+                notice = null,
+                buffering = true,
+                serverHost = ep.url.toUri().host?.takeIf { h -> h.isNotBlank() },
+                fileSizeBytes = 0L,
+            )
         }
         viewModelScope.launch {
             val meta = resolveMetadata()
@@ -871,18 +951,37 @@ class PlayerViewModel @Inject constructor(
     private fun playUrl(url: String, positionMs: Long, headers: Map<String, String> = streamHeaders) {
         resetVideoSize()
         lastKnownPositionMs = positionMs
+        latestBandwidthBps = 0L
+        everStarted = false
         applyRequestHeaders(headers)
-        _ui.update { it.copy(error = null, notice = null) }
+        _ui.update {
+            it.copy(
+                error = null,
+                notice = null,
+                serverHost = url.toUri().host?.takeIf { h -> h.isNotBlank() },
+                fileSizeBytes = 0L,
+            )
+        }
+        warmupRange(url, headers)
         player.setMediaItem(MediaItem.fromUri(url.toUri()))
         player.seekTo(positionMs)
         player.prepare()
         player.playWhenReady = true
+        // Refresh the reported file size for the new source.
+        viewModelScope.launch {
+            val size = runCatching { httpProbe.contentLength(url, headers) }.getOrNull()
+            resilientDataSourceFactory.noteLength(url, size ?: 0L)
+            _ui.update { it.copy(fileSizeBytes = size ?: 0L) }
+        }
     }
 
     private fun retrySameItem(positionMs: Long) {
         val item = player.currentMediaItem ?: return
         resetVideoSize()
         lastKnownPositionMs = positionMs
+        latestBandwidthBps = 0L
+        everStarted = false
+        mediaKey?.let { warmupRange(it) }
         player.clearMediaItems()
         player.setMediaItem(item)
         player.seekTo(positionMs)
@@ -890,12 +989,33 @@ class PlayerViewModel @Inject constructor(
         player.playWhenReady = true
     }
 
-    /** Tries another source/quality after a decoder failure (e.g. HEVC 10-bit on unsupported hardware). */
-    private fun tryAlternateSource(pos: Long, notice: String = DECODER_ALT_NOTICE) {
-        val failed = mediaKey ?: return
+    /** True when the failure is the server rejecting the URL (401/403/404/410). */
+    private fun isDeadUrl(error: PlaybackException): Boolean {
+        var cause: Throwable? = error
+        while (cause != null) {
+            if (cause is HttpDataSource.InvalidResponseCodeException && cause.responseCode in DEAD_HTTP_CODES) return true
+            cause = cause.cause
+        }
+        return false
+    }
+
+    /** Probes a URL before playback; if the server refuses it, routes to an alternate source. */
+    private fun redirectIfDeadUrl(url: String): Boolean {
+        val code = RangeProbe.status(url)
+        if (code == null || code !in DEAD_HTTP_CODES) return false
+        rejectedUrls += url
+        tryAlternateSource(0L, notice = SOURCE_RETRY_NOTICE, failedUrl = url)
+        return true
+    }
+
+    /** Tries another source/quality after a decoder or dead-URL failure. */
+    private fun tryAlternateSource(pos: Long, notice: String = DECODER_ALT_NOTICE, failedUrl: String = mediaKey ?: "") {
+        val failed = failedUrl
+        if (failed.isBlank()) return
         if (altInFlight) return
         altInFlight = true
         rejectedUrls += failed
+        runCatching { failed.toUri().host?.lowercase() }.getOrNull()?.let { rejectedHosts += it }
         if (altAttempts++ >= MAX_ALT_ATTEMPTS) {
             altInFlight = false
             _ui.update {
@@ -941,6 +1061,7 @@ class PlayerViewModel @Inject constructor(
                         year = displayYear,
                         imdbId = meta?.imdbId,
                         exclude = rejectedUrls,
+                        excludeHosts = rejectedHosts.toSet(),
                     )?.let { it.url to it.headers }
                 }
                 if (alt == null) {
@@ -973,21 +1094,29 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
-    // Apply the current stream's extra HTTP request headers to the data source.
     private fun applyRequestHeaders(headers: Map<String, String> = streamHeaders) {
         httpDataSourceFactory.setDefaultRequestProperties(headers)
+        resilientDataSourceFactory.requestHeaders = headers
+    }
+
+    private fun warmupRange(url: String, headers: Map<String, String> = streamHeaders) {
+        viewModelScope.launch { RangeProbe.warmup(probeClient, url, headers) }
     }
 
     override fun onCleared() {
         // Player is still valid on the main thread here; capture then persist.
         saveProgressNow()
         player.release()
+        SpoolRegistry.releaseAll()
     }
 
     private companion object {
         const val NEXT_UP_WINDOW_MS = 75_000L
-        const val READ_TIMEOUT_MS = 60_000
+        const val READ_TIMEOUT_MS = 25_000
         const val MAX_BITRATE_SAMPLES = 120
+        const val MAX_VIDEO_WIDTH = 1920
+        const val MAX_VIDEO_HEIGHT = 1080
+        private val DEAD_HTTP_CODES = setOf(401, 403, 404, 410)
         private const val TAG = "PlayerViewModel"
         /** Decoder-related PlaybackException codes (video/audio codec failures, not network). */
         private val DECODER_ERRORS =
@@ -998,5 +1127,8 @@ class PlayerViewModel @Inject constructor(
             "Your device can't decode this video format. Trying an alternate source..."
         private const val SOURCE_RETRY_NOTICE =
             "This stream is not responding. Trying an alternate source..."
+        private const val SOURCE_STALL_NOTICE =
+            "This stream is stalling. Trying another source..."
+        private const val STALL_SWITCH_MS = 2_500L
     }
 }

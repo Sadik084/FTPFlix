@@ -165,6 +165,7 @@ dependencies {
     implementation(libs.media3.exoplayer)
     implementation(libs.media3.exoplayer.hls)
     implementation(libs.media3.exoplayer.dash)
+    implementation(libs.media3.datasource)
     implementation(libs.media3.ui.compose)
 
     // Software AC-3 / E-AC-3 / DTS / TrueHD decoder extension. ExoPlayer has no

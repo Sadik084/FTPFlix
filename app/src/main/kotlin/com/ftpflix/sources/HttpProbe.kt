@@ -50,4 +50,14 @@ class HttpProbe @Inject constructor(okHttp: OkHttpClient) {
                 }
             }.getOrNull()
         }
+
+    /** HTTP status of a ranged GET probe, or null when the request itself failed. */
+    suspend fun responseCode(url: String, headers: Map<String, String> = emptyMap()): Int? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder().url(url).header("Range", "bytes=0-0")
+                headers.forEach { (k, v) -> req.header(k, v) }
+                client.newCall(req.build()).execute().use { it.code }
+            }.getOrNull()
+        }
 }

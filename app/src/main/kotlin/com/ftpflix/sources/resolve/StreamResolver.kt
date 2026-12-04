@@ -1,5 +1,6 @@
 package com.ftpflix.sources.resolve
 
+import android.net.Uri
 import android.util.Log
 import androidx.media3.common.util.UnstableApi
 import com.ftpflix.core.config.SourceHealthStore
@@ -136,10 +137,11 @@ class StreamResolver @Inject constructor(
         imdbId: String? = null,
         tmdbId: String? = null,
         exclude: Set<String>,
+        excludeHosts: Set<String> = emptySet(),
     ): ResolvedStream? {
         // Smaller encodes are often real H.264 even when the 1080p one is mislabeled HEVC.
         val lower = resolve(title, year, imdbId, tmdbId, force = true, preferredHeight = 720)
-        if (lower != null && lower.url !in exclude && httpProbe.headOk(lower.url, lower.headers)) {
+        if (lower != null && lower.url !in exclude && !isHostExcluded(lower, excludeHosts) && likelyAlive(lower)) {
             Log.d(TAG, "resolveAlternate 720p '$title' -> ${lower.url}")
             return lower
         }
@@ -161,12 +163,24 @@ class StreamResolver @Inject constructor(
             }.awaitAll()
         }
         for ((s, hit) in results) {
-            if (hit != null && hit.url !in exclude && httpProbe.headOk(hit.url, hit.headers)) {
+            if (hit != null && hit.url !in exclude && !isHostExcluded(hit, excludeHosts) && likelyAlive(hit)) {
                 Log.d(TAG, "resolveAlternate ${s.name} '$title' -> ${hit.url}")
                 return hit
             }
         }
         return null
+    }
+
+    /** Prefer attempts over HEAD: only definitive refusals are skipped. */
+    private suspend fun likelyAlive(stream: ResolvedStream): Boolean {
+        val code = httpProbe.responseCode(stream.url, stream.headers) ?: return true
+        return code !in DEAD_HTTP_CODES
+    }
+
+    private fun isHostExcluded(stream: ResolvedStream, excludeHosts: Set<String>): Boolean {
+        if (stream.host.lowercase() in excludeHosts) return true
+        val domain = runCatching { Uri.parse(stream.url).host }.getOrNull()?.lowercase() ?: return false
+        return domain in excludeHosts
     }
 
     // Resolve enabled sources in parallel; wait for all, then pick the first hit in user order.
@@ -308,5 +322,6 @@ class StreamResolver @Inject constructor(
         /** RoarZone stream URLs embed the Emby access token; keep them well under its life. */
         private const val ROARZONE_TTL_MS = 25 * 60_000L
         private const val L1_RESOLVE_TTL_MS = 60_000L
+        private val DEAD_HTTP_CODES = setOf(401, 403, 404, 410)
     }
 }
