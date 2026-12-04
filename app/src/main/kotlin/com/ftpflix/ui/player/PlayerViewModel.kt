@@ -475,13 +475,19 @@ class PlayerViewModel @Inject constructor(
             val length = size.await()
             resilientDataSourceFactory.noteLength(key, length ?: 0L)
             _ui.update { it.copy(fileSizeBytes = length ?: 0L) }
+            // Resolve the resume position before any source redirect so alternates don't restart.
             val content = contentKey.ifBlank { key }
-            history.get(content)?.takeIf { it.streamUrl == key }?.let { saved ->
-                // Finished items restart from the beginning (rewatch); partially watched ones resume where they stopped.
-                if (!saved.isFinished && saved.positionMs in 1 until saved.durationMs) {
-                    player.seekTo(saved.positionMs)
-                    lastKnownPositionMs = saved.positionMs
-                }
+            val resumeMs = history.get(content)?.let { saved ->
+                if (!saved.isFinished && saved.positionMs > 0 &&
+                    (saved.durationMs == 0L || saved.positionMs < saved.durationMs)
+                ) {
+                    saved.positionMs
+                } else 0L
+            } ?: 0L
+            if (redirectIfDeadUrl(key, resumeMs)) return@launch
+            if (resumeMs > 0) {
+                player.seekTo(resumeMs)
+                lastKnownPositionMs = resumeMs
             }
             player.prepare()
             player.playWhenReady = true
@@ -963,6 +969,7 @@ class PlayerViewModel @Inject constructor(
             )
         }
         warmupRange(url, headers)
+        player.clearMediaItems()
         player.setMediaItem(MediaItem.fromUri(url.toUri()))
         player.seekTo(positionMs)
         player.prepare()
@@ -999,12 +1006,26 @@ class PlayerViewModel @Inject constructor(
         return false
     }
 
-    /** Probes a URL before playback; if the server refuses it, routes to an alternate source. */
-    private fun redirectIfDeadUrl(url: String): Boolean {
+    /** Routes to an alternate source when the server refuses the URL. */
+    private fun redirectIfDeadUrl(url: String, positionMs: Long = 0L): Boolean {
         val code = RangeProbe.status(url)
         if (code == null || code !in DEAD_HTTP_CODES) return false
         rejectedUrls += url
-        tryAlternateSource(0L, notice = SOURCE_RETRY_NOTICE, failedUrl = url)
+        val gen = loadGeneration
+        viewModelScope.launch {
+            // Re-resolve the same item first: Continue Watching links often just expire.
+            val title = displayTitle.ifBlank { displayEpisodeLabel.ifBlank { "" } }
+            val refreshed = if (title.isBlank()) null else runCatching {
+                streamResolver.resolve(title, displayYear, imdbId = resolveMetadata()?.imdbId, force = true)
+            }.getOrNull()
+            if (loadGeneration == gen &&
+                refreshed != null && refreshed.url != url && refreshed.url !in rejectedUrls
+            ) {
+                playUrl(refreshed.url, positionMs, refreshed.headers)
+            } else {
+                tryAlternateSource(positionMs, notice = SOURCE_RETRY_NOTICE, failedUrl = url)
+            }
+        }
         return true
     }
 
