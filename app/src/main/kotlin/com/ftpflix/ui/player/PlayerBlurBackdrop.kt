@@ -3,6 +3,8 @@ package com.ftpflix.ui.player
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.runtime.Composable
@@ -98,12 +100,26 @@ fun PlayerBlurBox(
     modifier: Modifier = Modifier,
     shape: Shape = RectangleShape,
     tint: Color = Color.Black.copy(alpha = 0.35f),
+    onClick: (() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit = {},
 ) {
     var origin by remember { mutableStateOf(Offset.Zero) }
+    val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = modifier
             .clip(shape)
+            .then(
+                if (onClick != null) {
+                    // No ripple: a bounded ripple ignores the shape clip and shows as a square.
+                    Modifier.clickable(
+                        interactionSource = interaction,
+                        indication = null,
+                        onClick = onClick,
+                    )
+                } else {
+                    Modifier
+                }
+            )
             .onGloballyPositioned { origin = it.positionInRoot() }
             .drawBehind {
                 val b = backdrop

@@ -737,11 +737,11 @@ fun PlayerScreen(
                     tint = GlassFillActive,
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .border(1.dp, GlassBorderActive, RoundedCornerShape(50))
-                        .clickable {
-                            vm.toggleLock()
-                            controlsVisible = true
-                        }
+                        .border(1.dp, GlassBorderActive, RoundedCornerShape(50)),
+                    onClick = {
+                        vm.toggleLock()
+                        controlsVisible = true
+                    }
                 ) {
                     Row(
                         Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
@@ -845,8 +845,8 @@ private fun GlassCircleButton(
         tint = if (emphasized) GlassFillActive else GlassFill,
         modifier = Modifier
             .size(size)
-            .border(1.dp, if (emphasized) GlassBorderActive else GlassBorder, CircleShape)
-            .clickable(onClick = onClick),
+            .border(1.dp, if (emphasized) GlassBorderActive else GlassBorder, CircleShape),
+        onClick = onClick,
     ) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Icon(icon, contentDescription, tint = Color.White, modifier = Modifier.size(iconSize))
@@ -866,8 +866,8 @@ private fun GlassPill(
         shape = RoundedCornerShape(50),
         tint = GlassFill,
         modifier = Modifier
-            .border(1.dp, GlassBorder, RoundedCornerShape(50))
-            .clickable(onClick = onClick),
+            .border(1.dp, GlassBorder, RoundedCornerShape(50)),
+        onClick = onClick,
     ) {
         Row(
             Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
@@ -1293,8 +1293,8 @@ private fun NextUpPill(label: String?, backdrop: BlurBackdrop?, onPlay: () -> Un
         shape = RoundedCornerShape(20.dp),
         tint = Color.Black.copy(alpha = 0.42f),
         modifier = Modifier
-            .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(20.dp))
-            .clickable(onClick = onPlay)
+            .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(20.dp)),
+        onClick = onPlay,
     ) {
         Row(
             Modifier.padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
