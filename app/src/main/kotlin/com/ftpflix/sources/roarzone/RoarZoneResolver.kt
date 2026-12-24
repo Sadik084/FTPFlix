@@ -18,6 +18,19 @@ class RoarZoneResolver @Inject constructor(
 
     private fun EmbyItem.hasId(): Boolean = !id.isNullOrBlank()
 
+    /** True for an Emby video URL served by this source. */
+    fun isRoarStream(url: String): Boolean = itemIdFromUrl(url) != null
+
+    private fun itemIdFromUrl(url: String): String? =
+        Regex("/emby/Videos/([^/?#]+)").find(url)?.groupValues?.get(1)
+
+    /** Re-authenticates and rebuilds the HLS URL for the same item after the token expires. */
+    suspend fun refreshUrl(failedUrl: String): String? {
+        val itemId = itemIdFromUrl(failedUrl) ?: return null
+        val token = api.currentToken(force = true) ?: return null
+        return api.hlsUrl(itemId, token)
+    }
+
     private fun EmbyItem.matchesQuery(imdbId: String?, title: String): Boolean =
         (imdbId != null) || matchesTitle(name.orEmpty(), year, title, queryYear = null)
 

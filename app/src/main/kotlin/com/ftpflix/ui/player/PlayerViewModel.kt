@@ -38,6 +38,7 @@ import com.ftpflix.sources.resolve.EpisodeStream
 import com.ftpflix.sources.resolve.SeriesResolver
 import com.ftpflix.sources.resolve.StreamResolver
 import com.ftpflix.sources.resolve.withTmdbSeasons
+import com.ftpflix.sources.roarzone.RoarZoneResolver
 import com.ftpflix.ui.components.isUpcoming
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -119,6 +120,7 @@ class PlayerViewModel @Inject constructor(
     private val history: HistoryRepository,
     private val streamResolver: StreamResolver,
     private val seriesResolver: SeriesResolver,
+    private val roarZoneResolver: RoarZoneResolver,
     private val metadataRepo: MetadataRepository,
     private val httpProbe: HttpProbe,
     okHttp: OkHttpClient,
@@ -332,15 +334,30 @@ class PlayerViewModel @Inject constructor(
                     "Playback error code=${error.errorCode} decoderError=$isDecoderError url=${mediaKey ?: "?"} msg=${error.message}",
                     error
                 )
+                // A reclaimed decoder resource is transient: retry once in place before swapping sources.
+                if (error.errorCode == PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED && !retried) {
+                    retried = true
+                    retrySameItem(bestKnownPositionMs())
+                    return
+                }
                 if (isDecoderError) {
                     tryAlternateSource(bestKnownPositionMs())
                     return
                 }
                 if (!retried) {
                     retried = true
+                    val pos = bestKnownPositionMs()
+                    val gen = loadGeneration
                     // A 4xx answer means the URL itself is dead; don't trust HEAD or replay it.
                     if (isDeadUrl(error)) {
-                        tryAlternateSource(bestKnownPositionMs(), notice = SOURCE_RETRY_NOTICE)
+                        val deadUrl = mediaKey ?: return
+                        viewModelScope.launch {
+                            val recovered = recoverCurrentStream(deadUrl, pos, gen)
+                            if (gen != loadGeneration) return@launch
+                            if (!recovered) {
+                                tryAlternateSource(pos, notice = SOURCE_RETRY_NOTICE, failedUrl = deadUrl)
+                            }
+                        }
                         return
                     }
                     // A one-off timeout on the first load usually means the host is not sending bytes.
@@ -348,52 +365,26 @@ class PlayerViewModel @Inject constructor(
                         (error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
                             error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT)
                     ) {
-                        tryAlternateSource(bestKnownPositionMs(), notice = SOURCE_STALL_NOTICE)
+                        tryAlternateSource(pos, notice = SOURCE_STALL_NOTICE)
                         return
                     }
                     // Retry from the last known position, never from 0.
-                    val pos = bestKnownPositionMs()
-                    val gen = loadGeneration
                     viewModelScope.launch {
                         // Dismiss the retry if the user opened something else while we probed.
                         if (gen != loadGeneration) return@launch
+                        val currentUrl = mediaKey ?: return@launch
                         // Probe the current URL first; transient errors re-prepare the same item, never re-resolve.
-                        val urlStillAlive = mediaKey?.let { httpProbe.headOk(it, streamHeaders) } == true
+                        val urlStillAlive = httpProbe.headOk(currentUrl, streamHeaders)
+                        if (gen != loadGeneration) return@launch
                         if (urlStillAlive) {
-                            if (gen == loadGeneration) retrySameItem(pos)
+                            retrySameItem(pos)
                             return@launch
                         }
-                        // URL is dead: re-resolve once, with the year so the resolver's year gate stays engaged.
-                        val title = displayTitle.ifBlank {
-                            displayEpisodeLabel.ifBlank { "" }
-                        }
-                        val fresh = if (title.isBlank()) null else try {
-                            streamResolver.resolve(
-                                title, displayYear,
-                                imdbId = resolveMetadata()?.imdbId, force = true
-                            )
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            null
-                        }
+                        val recovered = recoverCurrentStream(currentUrl, pos, gen)
                         if (gen != loadGeneration) return@launch
-                        when {
-                            // Accept a different URL only when it is the same movie.
-                            fresh != null && fresh.url != mediaKey &&
-                                StreamMeta.sameMovieTitle(mediaKey, fresh.url) -> {
-                                mediaKey = fresh.url
-                                streamHeaders = fresh.headers
-                                retried = false
-                                playUrl(fresh.url, pos, fresh.headers)
-                            }
-                            // Same URL again: try another source.
-                            fresh != null && fresh.url == mediaKey ->
-                                tryAlternateSource(pos, notice = SOURCE_RETRY_NOTICE)
-                            fresh != null -> retrySameItem(pos)
+                        if (!recovered) {
                             // Last resort: re-prepare the current item at the last known position.
-                            pos > 0 -> retrySameItem(pos)
-                            else -> _ui.update {
+                            if (pos > 0) retrySameItem(pos) else _ui.update {
                                 it.copy(error = "Could not play this file. Please try again.")
                             }
                         }
@@ -1064,6 +1055,86 @@ class PlayerViewModel @Inject constructor(
         return false
     }
 
+    /** Series season/episode of the item currently being played, or null for movies. */
+    private fun currentEpisodeRef(): Pair<Int, Int>? {
+        if (playbackSession.contentKey == contentKey) {
+            playbackSession.current()?.let { ep ->
+                val season = ep.season
+                val episode = ep.episode
+                if (season != null && episode != null) return season to episode
+            }
+        }
+        val (season, episode) = parseEpisodeLabel(displayEpisodeLabel)
+        return if (season > 0 && episode > 0) season to episode else null
+    }
+
+    /**
+     * Re-resolves the same item after its URL dies: refreshes the RoarZone token, or asks the
+     * series/movie resolver again. Only accepts a URL for the same episode or movie.
+     */
+    private suspend fun recoverCurrentStream(url: String, pos: Long, gen: Long): Boolean {
+        // RoarZone/Emby URLs embed a short-lived token: re-auth and rebuild the HLS URL first.
+        if (roarZoneResolver.isRoarStream(url)) {
+            val fresh = runCatching { roarZoneResolver.refreshUrl(url) }.getOrNull()
+            if (gen != loadGeneration) return true
+            if (!fresh.isNullOrBlank() && fresh != url && fresh !in rejectedUrls) {
+                rejectedUrls += url
+                mediaKey = fresh
+                streamHeaders = emptyMap()
+                retried = false
+                _ui.update { it.copy(notice = null) }
+                playUrl(fresh, pos, emptyMap())
+                return true
+            }
+        }
+        val title = displayTitle.ifBlank { displayEpisodeLabel.ifBlank { "" } }
+        if (title.isBlank()) return false
+        val meta = resolveMetadata()
+        val episode = currentEpisodeRef()
+        if (episode != null) {
+            val alt = runCatching {
+                seriesResolver.alternateEpisode(
+                    title = title,
+                    year = displayYear,
+                    imdbId = meta?.imdbId,
+                    seasonCount = meta?.numberOfSeasons,
+                    season = episode.first,
+                    episode = episode.second,
+                    failedUrl = url,
+                    exclude = rejectedUrls + url,
+                )
+            }.getOrNull()
+            if (gen != loadGeneration) return true
+            if (alt != null && alt.url.isNotBlank() && alt.url !in rejectedUrls) {
+                rejectedUrls += url
+                mediaKey = alt.url
+                streamHeaders = alt.headers
+                retried = false
+                _ui.update { it.copy(notice = null) }
+                playUrl(alt.url, pos, alt.headers)
+                return true
+            }
+            return false
+        }
+        val fresh = runCatching {
+            streamResolver.resolve(title, displayYear, imdbId = meta?.imdbId, force = true)
+        }.getOrNull()
+        if (gen != loadGeneration) return true
+        // Accept a different URL only when it is the same movie.
+        if (fresh != null && fresh.url != url && fresh.url !in rejectedUrls &&
+            StreamMeta.sameMovieTitle(url, fresh.url)
+        ) {
+            rejectedUrls += url
+            mediaKey = fresh.url
+            streamHeaders = fresh.headers
+            retried = false
+            _ui.update { it.copy(notice = null) }
+            playUrl(fresh.url, pos, fresh.headers)
+            return true
+        }
+        return false
+    }
+
     /** Routes to an alternate source when the server refuses the URL. */
     private fun redirectIfDeadUrl(url: String, positionMs: Long = 0L): Boolean {
         val code = RangeProbe.status(url)
@@ -1071,16 +1142,9 @@ class PlayerViewModel @Inject constructor(
         rejectedUrls += url
         val gen = loadGeneration
         viewModelScope.launch {
-            // Re-resolve the same item first: Continue Watching links often just expire.
-            val title = displayTitle.ifBlank { displayEpisodeLabel.ifBlank { "" } }
-            val refreshed = if (title.isBlank()) null else runCatching {
-                streamResolver.resolve(title, displayYear, imdbId = resolveMetadata()?.imdbId, force = true)
-            }.getOrNull()
-            if (loadGeneration == gen &&
-                refreshed != null && refreshed.url != url && refreshed.url !in rejectedUrls
-            ) {
-                playUrl(refreshed.url, positionMs, refreshed.headers)
-            } else {
+            val recovered = recoverCurrentStream(url, positionMs, gen)
+            if (gen != loadGeneration) return@launch
+            if (!recovered) {
                 tryAlternateSource(positionMs, notice = SOURCE_RETRY_NOTICE, failedUrl = url)
             }
         }
@@ -1123,14 +1187,15 @@ class PlayerViewModel @Inject constructor(
                     return@launch
                 }
                 val meta = resolveMetadata()
-                val alt = if (playbackSession.hasEpisodes) {
+                val episode = currentEpisodeRef()
+                val alt = if (episode != null) {
                     seriesResolver.alternateEpisode(
                         title = title,
                         year = displayYear,
                         imdbId = meta?.imdbId,
                         seasonCount = meta?.numberOfSeasons,
-                        season = playbackSession.current()?.season,
-                        episode = playbackSession.current()?.episode,
+                        season = episode.first,
+                        episode = episode.second,
                         failedUrl = failed,
                         exclude = rejectedUrls,
                     )?.let { it.url to it.headers }
