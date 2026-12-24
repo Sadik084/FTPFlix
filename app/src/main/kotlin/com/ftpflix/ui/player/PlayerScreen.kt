@@ -5,7 +5,15 @@ import android.content.Context
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.os.Build
+import android.view.SurfaceView
+import android.view.TextureView
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
+import com.ftpflix.BuildConfig
+import com.ftpflix.blur.BlurDebugState
+import com.ftpflix.blur.BlurSnapshots
+import com.ftpflix.blur.KawaseBlurView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.core.Transition
@@ -74,7 +82,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -89,7 +96,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
@@ -161,6 +167,33 @@ private val GlassFillActive = Color.White.copy(alpha = 0.32f)
 private val GlassBorder = Color.White.copy(alpha = 0.35f)
 private val GlassBorderActive = Color.White.copy(alpha = 0.6f)
 
+private fun findVideoSurface(root: View): View? {
+    var best: View? = null
+    var bestArea = -1
+    fun insideBlurView(v: View): Boolean {
+        var parent = v.parent
+        while (parent is View) {
+            if (parent is KawaseBlurView) return true
+            parent = parent.parent
+        }
+        return false
+    }
+    fun walk(v: View) {
+        if ((v is SurfaceView || v is TextureView) && !insideBlurView(v)) {
+            val area = v.width * v.height
+            if (area > bestArea) {
+                bestArea = area
+                best = v
+            }
+        }
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) walk(v.getChildAt(i))
+        }
+    }
+    walk(root)
+    return best
+}
+
 @UnstableApi
 @Composable
 fun PlayerScreen(
@@ -182,9 +215,48 @@ fun PlayerScreen(
     var seekDragging by remember { mutableStateOf(value = false) }
     var brightnessValue by remember { mutableFloatStateOf(0.5f) }
     var volumeValue by remember { mutableFloatStateOf(0.5f) }
+    var backdropFrame by remember { mutableStateOf<BlurSourceFrame?>(null) }
+    val blurredBackdrop = rememberBlurredBackdrop(backdropFrame)
+    var capturingBackdrop by remember { mutableStateOf(false) }
+    var firstFrame by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val activity = context as? Activity
     val view = LocalView.current
+    fun captureBackdrop() {
+        if (!firstFrame || capturingBackdrop) return
+        val target = findVideoSurface(view.rootView)
+        if (target == null) {
+            android.util.Log.w("KawaseBlur", "no video surface found")
+            return
+        }
+        if (target.width <= 0 || target.height <= 0) return
+        // Record where the video sits relative to the Compose root, so each glass element
+        // can sample the correct slice of the blurred frame.
+        val rootLoc = IntArray(2)
+        val targetLoc = IntArray(2)
+        view.getLocationOnScreen(rootLoc)
+        target.getLocationOnScreen(targetLoc)
+        val left = (targetLoc[0] - rootLoc[0]).toFloat()
+        val top = (targetLoc[1] - rootLoc[1]).toFloat()
+        val width = target.width.toFloat()
+        val height = target.height.toFloat()
+        capturingBackdrop = true
+        BlurSnapshots.captureHardwareAsync(target, 480) { bmp ->
+            capturingBackdrop = false
+            if (bmp != null) {
+                backdropFrame = BlurSourceFrame(bmp, left, top, width, height)
+            }
+        }
+    }
+    DisposableEffect(vm.player) {
+        val listener = object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                firstFrame = true
+            }
+        }
+        vm.player.addListener(listener)
+        onDispose { vm.player.removeListener(listener) }
+    }
 
     LaunchedEffect(Unit) {
         brightnessValue = activity?.window?.attributes?.screenBrightness
@@ -264,6 +336,15 @@ fun PlayerScreen(
         view.keepScreenOn = ui.isPlaying
         if (ui.isPlaying) RefreshRate.normal(view) else RefreshRate.low(view)
     }
+    LaunchedEffect(firstFrame, controlsVisible, showNextUp) {
+        if (firstFrame && (controlsVisible || showNextUp)) {
+            captureBackdrop()
+            while (controlsVisible || showNextUp) {
+                delay(1200.milliseconds)
+                captureBackdrop()
+            }
+        }
+    }
     val locked by rememberUpdatedState(ui.locked)
     val dragAdjuster = remember {
         DragAdjuster { isBrightness, value ->
@@ -280,7 +361,10 @@ fun PlayerScreen(
             .pointerInput(Unit) {
                 // Tap toggles controls; press alone must not (it precedes drags and double-taps).
                 detectTapGestures(
-                    onTap = { controlsVisible = !controlsVisible },
+                    onTap = {
+                        if (!controlsVisible) captureBackdrop()
+                        controlsVisible = !controlsVisible
+                    },
                     onDoubleTap = { offset ->
                         if (locked) return@detectTapGestures
                         val width = size.width
@@ -326,6 +410,32 @@ fun PlayerScreen(
             }
         }
 
+        AnimatedVisibility(
+            visible = controlsVisible && !ui.locked && ui.error == null,
+            enter = fadeIn(tween(220)),
+            exit = fadeOut(tween(180)),
+        ) {
+            // Light scrim only: the blur lives under each control and overlay.
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.14f))
+            )
+        }
+
+        if (BuildConfig.DEBUG) {
+            Text(
+                text = "blur ff=$firstFrame bmp=${backdropFrame != null} img=${blurredBackdrop != null} " +
+                    "lvl=${BlurDebugState.levels} egl=${BlurDebugState.eglOk} " +
+                    "sw=${BlurDebugState.swaps} src=${BlurDebugState.srcW}x${BlurDebugState.srcH}",
+                color = Color.Yellow,
+                fontSize = 10.sp,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp),
+            )
+        }
+
         // Media3 only decodes subtitle cues; something has to draw them.
         val subtitleBottomPadding by animateDpAsState(
             targetValue = if (controlsVisible && !ui.locked) 170.dp else 48.dp,
@@ -334,6 +444,7 @@ fun PlayerScreen(
         )
         SubtitleOverlay(
             player = vm.player,
+            backdrop = blurredBackdrop,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 // Sit above the control bar so cues stay readable.
@@ -374,6 +485,7 @@ fun PlayerScreen(
             modifier = Modifier.align(Alignment.CenterStart)
         ) {
             PercentChip(
+                backdrop = blurredBackdrop,
                 percent = (brightnessValue * 100).roundToInt(),
                 modifier = Modifier.padding(start = 44.dp)
             )
@@ -385,6 +497,7 @@ fun PlayerScreen(
             modifier = Modifier.align(Alignment.CenterEnd)
         ) {
             PercentChip(
+                backdrop = blurredBackdrop,
                 percent = (volumeValue * 100).roundToInt(),
                 modifier = Modifier.padding(end = 44.dp)
             )
@@ -401,6 +514,7 @@ fun PlayerScreen(
             androidx.compose.runtime.key(pulse.id) {
                 SeekPulseOverlay(
                     forward = pulse.forward,
+                    backdrop = blurredBackdrop,
                     onDone = { if (seekPulse?.id == pulse.id) seekPulse = null },
                     modifier = Modifier.align(
                         if (pulse.forward) Alignment.CenterEnd else Alignment.CenterStart
@@ -421,13 +535,14 @@ fun PlayerScreen(
         }
 
         ui.notice?.let { notice ->
-            Surface(
+            PlayerBlurBox(
+                backdrop = blurredBackdrop,
+                shape = RoundedCornerShape(50),
+                tint = Color.Black.copy(alpha = 0.45f),
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 84.dp)
                     .fillMaxWidth(0.86f),
-                shape = RoundedCornerShape(50),
-                color = Color.Black.copy(alpha = 0.72f),
             ) {
                 Text(
                     notice,
@@ -455,8 +570,8 @@ fun PlayerScreen(
                         .background(
                             Brush.verticalGradient(
                                 listOf(
-                                    Color.Black.copy(alpha = 0.70f),
-                                    Color.Black.copy(alpha = 0.20f),
+                                    Color.Black.copy(alpha = 0.55f),
+                                    Color.Black.copy(alpha = 0.14f),
                                     Color.Transparent
                                 )
                             )
@@ -468,6 +583,7 @@ fun PlayerScreen(
                     GlassCircleButton(
                         Icons.AutoMirrored.Rounded.ArrowBack,
                         "Back",
+                        backdrop = blurredBackdrop,
                         onClick = onBack
                     )
                     Spacer(Modifier.width(Spacing.md))
@@ -491,7 +607,12 @@ fun PlayerScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    GlassCircleButton(Icons.Rounded.Lock, "Lock", size = 42.dp) {
+                    GlassCircleButton(
+                        Icons.Rounded.Lock,
+                        "Lock",
+                        backdrop = blurredBackdrop,
+                        size = 42.dp
+                    ) {
                         vm.toggleLock()
                     }
                 }
@@ -507,35 +628,27 @@ fun PlayerScreen(
                 ) {
                     GlassCircleButton(
                         Icons.Rounded.Replay10, "Back 10s",
+                        backdrop = blurredBackdrop,
                         size = 56.dp, iconSize = 26.dp
                     ) { vm.seekBy(-10_000) }
                     Spacer(Modifier.width(Spacing.xl))
                     Box(contentAlignment = Alignment.Center) {
-                        // Soft glow behind play; radial gradient, since blur clips to a rectangle.
-                        Box(
-                            Modifier
-                                .size(140.dp)
-                                .background(
-                                    Brush.radialGradient(
-                                        listOf(
-                                            Color.White.copy(alpha = 0.38f),
-                                            Color.White.copy(alpha = 0.16f),
-                                            Color.Transparent
-                                        )
-                                    )
-                                )
-                        )
                         GlassCircleButton(
                             if (ui.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             if (ui.isPlaying) "Pause" else "Play",
+                            backdrop = blurredBackdrop,
                             size = 72.dp,
                             iconSize = 34.dp,
                             emphasized = true
-                        ) { vm.togglePlayPause() }
+                        ) {
+                            if (ui.isPlaying) captureBackdrop()
+                            vm.togglePlayPause()
+                        }
                     }
                     Spacer(Modifier.width(Spacing.xl))
                     GlassCircleButton(
                         Icons.Rounded.Forward10, "Forward 10s",
+                        backdrop = blurredBackdrop,
                         size = 56.dp, iconSize = 26.dp
                     ) { vm.seekBy(10_000) }
                 }
@@ -547,8 +660,8 @@ fun PlayerScreen(
                             Brush.verticalGradient(
                                 listOf(
                                     Color.Transparent,
-                                    Color.Black.copy(alpha = 0.25f),
-                                    Color.Black.copy(alpha = 0.75f)
+                                    Color.Black.copy(alpha = 0.14f),
+                                    Color.Black.copy(alpha = 0.55f)
                                 )
                             )
                         )
@@ -588,18 +701,19 @@ fun PlayerScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            GlassPill(Icons.Rounded.GraphicEq, "Audio") { openPanel = Panel.Audio }
-                            GlassPill(Icons.Rounded.Subtitles, "Subs") { openPanel = Panel.Subs }
+                            GlassPill(Icons.Rounded.GraphicEq, "Audio", backdrop = blurredBackdrop) { openPanel = Panel.Audio }
+                            GlassPill(Icons.Rounded.Subtitles, "Subs", backdrop = blurredBackdrop) { openPanel = Panel.Subs }
                             if (vm.hasEpisodes) {
                                 GlassPill(
-                                    Icons.AutoMirrored.Rounded.PlaylistPlay, "Episodes"
+                                    Icons.AutoMirrored.Rounded.PlaylistPlay, "Episodes",
+                                    backdrop = blurredBackdrop
                                 ) { openPanel = Panel.Episodes }
                             }
                             // Side panels instead of DropdownMenus: dropdowns inside the scrolling pill row clipped and mispositioned.
-                            GlassPill(Icons.Rounded.Info, "Info") { openPanel = Panel.Info }
-                            GlassPill(Icons.Rounded.Speed, "${ui.speed}x") { openPanel = Panel.Speed }
-                            GlassPill(Icons.Rounded.AspectRatio, ui.fitMode.name) { openPanel = Panel.Fit }
-                            GlassPill(Icons.Rounded.Lock, "Lock") { vm.toggleLock() }
+                            GlassPill(Icons.Rounded.Info, "Info", backdrop = blurredBackdrop) { openPanel = Panel.Info }
+                            GlassPill(Icons.Rounded.Speed, "${ui.speed}x", backdrop = blurredBackdrop) { openPanel = Panel.Speed }
+                            GlassPill(Icons.Rounded.AspectRatio, ui.fitMode.name, backdrop = blurredBackdrop) { openPanel = Panel.Fit }
+                            GlassPill(Icons.Rounded.Lock, "Lock", backdrop = blurredBackdrop) { vm.toggleLock() }
                         }
                     }
                 }
@@ -617,26 +731,30 @@ fun PlayerScreen(
                         detectTapGestures { controlsVisible = !controlsVisible }
                     }
             ) {
-                Row(
-                    Modifier
+                PlayerBlurBox(
+                    backdrop = blurredBackdrop,
+                    shape = RoundedCornerShape(50),
+                    tint = GlassFillActive,
+                    modifier = Modifier
                         .align(Alignment.Center)
-                        .clip(RoundedCornerShape(50))
-                        .background(GlassFillActive)
                         .border(1.dp, GlassBorderActive, RoundedCornerShape(50))
                         .clickable {
                             vm.toggleLock()
                             controlsVisible = true
                         }
-                        .padding(horizontal = 20.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
                 ) {
-                    Icon(Icons.Rounded.LockOpen, null, tint = Color.White, modifier = Modifier.size(16.dp))
-                    Text(
-                        "Tap to Unlock Screen",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = Color.White
-                    )
+                    Row(
+                        Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+                    ) {
+                        Icon(Icons.Rounded.LockOpen, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                        Text(
+                            "Tap to Unlock Screen",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White
+                        )
+                    }
                 }
             }
         }
@@ -657,6 +775,7 @@ fun PlayerScreen(
                     Panel.Speed -> "Playback speed"
                     Panel.Fit -> "Fit to screen"
                 },
+                backdrop = blurredBackdrop,
                 onDismiss = { openPanel = null }
             ) {
                 when (activePanel) {
@@ -702,6 +821,7 @@ fun PlayerScreen(
         ) {
             NextUpPill(
                 label = vm.nextEpisodeLabel(),
+                backdrop = blurredBackdrop,
                 onPlay = { vm.playNextEpisode() },
                 onDismiss = { vm.dismissNextUp() }
             )
@@ -713,21 +833,24 @@ fun PlayerScreen(
 private fun GlassCircleButton(
     icon: ImageVector,
     contentDescription: String,
+    backdrop: BlurBackdrop?,
     size: Dp = 48.dp,
     iconSize: Dp = 22.dp,
     emphasized: Boolean = false,
     onClick: () -> Unit
 ) {
-    Box(
-        Modifier
+    PlayerBlurBox(
+        backdrop = backdrop,
+        shape = CircleShape,
+        tint = if (emphasized) GlassFillActive else GlassFill,
+        modifier = Modifier
             .size(size)
-            .clip(CircleShape)
-            .background(if (emphasized) GlassFillActive else GlassFill)
             .border(1.dp, if (emphasized) GlassBorderActive else GlassBorder, CircleShape)
             .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center
     ) {
-        Icon(icon, contentDescription, tint = Color.White, modifier = Modifier.size(iconSize))
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Icon(icon, contentDescription, tint = Color.White, modifier = Modifier.size(iconSize))
+        }
     }
 }
 
@@ -735,25 +858,30 @@ private fun GlassCircleButton(
 private fun GlassPill(
     icon: ImageVector,
     label: String,
+    backdrop: BlurBackdrop?,
     onClick: () -> Unit
 ) {
-    Row(
-        Modifier
-            .clip(RoundedCornerShape(50))
-            .background(GlassFill)
+    PlayerBlurBox(
+        backdrop = backdrop,
+        shape = RoundedCornerShape(50),
+        tint = GlassFill,
+        modifier = Modifier
             .border(1.dp, GlassBorder, RoundedCornerShape(50))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+            .clickable(onClick = onClick),
     ) {
-        Icon(icon, null, tint = Color.White, modifier = Modifier.size(14.dp))
-        Text(
-            label,
-            style = MaterialTheme.typography.labelLarge,
-            color = Color.White,
-            maxLines = 1
-        )
+        Row(
+            Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(icon, null, tint = Color.White, modifier = Modifier.size(14.dp))
+            Text(
+                label,
+                style = MaterialTheme.typography.labelLarge,
+                color = Color.White,
+                maxLines = 1
+            )
+        }
     }
 }
 
@@ -794,7 +922,6 @@ private fun VerticalGestureSlider(
                 .fillMaxWidth()
                 .fillMaxHeight(fill.coerceIn(0f, 1f))
                 .align(Alignment.BottomCenter)
-                .blur(3.dp)
                 .background(Color.White.copy(alpha = 0.55f), RoundedCornerShape(50))
         )
         Box(
@@ -808,18 +935,18 @@ private fun VerticalGestureSlider(
 }
 
 @Composable
-private fun PercentChip(percent: Int, modifier: Modifier = Modifier) {
-    Box(
-        modifier
-            .clip(RoundedCornerShape(50))
-            .background(GlassFill)
-            .border(1.dp, GlassBorder, RoundedCornerShape(50))
-            .padding(horizontal = 10.dp, vertical = 5.dp)
+private fun PercentChip(backdrop: BlurBackdrop?, percent: Int, modifier: Modifier = Modifier) {
+    PlayerBlurBox(
+        backdrop = backdrop,
+        shape = RoundedCornerShape(50),
+        tint = GlassFill,
+        modifier = modifier.border(1.dp, GlassBorder, RoundedCornerShape(50))
     ) {
         Text(
             "$percent%",
             style = MaterialTheme.typography.labelMedium,
-            color = Color.White
+            color = Color.White,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
         )
     }
 }
@@ -862,7 +989,6 @@ private fun SlimSeekbar(
                         .fillMaxWidth(fraction)
                         .height(thickness + 2.dp)
                         .clip(RoundedCornerShape(50))
-                        .blur(3.dp)
                         .background(Color.White.copy(alpha = 0.45f))
                 )
                 Box(
@@ -921,6 +1047,7 @@ private fun SlimSeekbar(
 @Composable
 private fun SeekPulseOverlay(
     forward: Boolean,
+    backdrop: BlurBackdrop?,
     onDone: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -931,7 +1058,10 @@ private fun SeekPulseOverlay(
         alpha.animateTo(0f, tween(450))
         onDone()
     }
-    Box(
+    PlayerBlurBox(
+        backdrop = backdrop,
+        shape = CircleShape,
+        tint = Color.White.copy(alpha = 0.16f),
         modifier = modifier
             .padding(horizontal = Spacing.xl)
             .graphicsLayer {
@@ -940,22 +1070,22 @@ private fun SeekPulseOverlay(
                 this.alpha = alpha.value
             }
             .size(84.dp)
-            .background(Color.White.copy(alpha = 0.20f), CircleShape)
             .border(1.dp, Color.White.copy(alpha = 0.40f), CircleShape),
-        contentAlignment = Alignment.Center
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Icon(
-                if (forward) Icons.Rounded.Forward10 else Icons.Rounded.Replay10,
-                contentDescription = null,
-                tint = Color.White,
-                modifier = Modifier.size(26.dp)
-            )
-            Text(
-                if (forward) "+10s" else "-10s",
-                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                color = Color.White
-            )
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(
+                    if (forward) Icons.Rounded.Forward10 else Icons.Rounded.Replay10,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(26.dp)
+                )
+                Text(
+                    if (forward) "+10s" else "-10s",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = Color.White
+                )
+            }
         }
     }
 }
@@ -963,7 +1093,7 @@ private fun SeekPulseOverlay(
 /** Draws decoded [Cue]s itself: Media3's [PlayerSurface] renders video only, so without this a selected subtitle track would never appear on screen. */
 @UnstableApi
 @Composable
-private fun SubtitleOverlay(player: Player, modifier: Modifier = Modifier) {
+private fun SubtitleOverlay(player: Player, backdrop: BlurBackdrop?, modifier: Modifier = Modifier) {
     var cues by remember { mutableStateOf<List<Cue>>(emptyList()) }
     DisposableEffect(player) {
         val listener = object : Player.Listener {
@@ -983,16 +1113,19 @@ private fun SubtitleOverlay(player: Player, modifier: Modifier = Modifier) {
         cues.forEach { cue ->
             val text = cue.text?.toString().orEmpty()
             if (text.isBlank()) return@forEach
-            Text(
-                text = text,
-                style = MaterialTheme.typography.titleMedium,
-                color = Color.White,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(Color.Black.copy(alpha = 0.72f))
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
-            )
+            PlayerBlurBox(
+                backdrop = backdrop,
+                shape = RoundedCornerShape(6.dp),
+                tint = Color.Black.copy(alpha = 0.42f),
+            ) {
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
         }
     }
 }
@@ -1154,34 +1287,38 @@ private fun SeasonChip(label: String, selected: Boolean, onClick: () -> Unit) {
 
 /** Netflix-style "Up next" pill shown near the end of an episode. */
 @Composable
-private fun NextUpPill(label: String?, onPlay: () -> Unit, onDismiss: () -> Unit) {
-    Row(
-        Modifier
-            .clip(RoundedCornerShape(20.dp))
-            .background(Color.White.copy(alpha = 0.14f))
+private fun NextUpPill(label: String?, backdrop: BlurBackdrop?, onPlay: () -> Unit, onDismiss: () -> Unit) {
+    PlayerBlurBox(
+        backdrop = backdrop,
+        shape = RoundedCornerShape(20.dp),
+        tint = Color.Black.copy(alpha = 0.42f),
+        modifier = Modifier
             .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(20.dp))
             .clickable(onClick = onPlay)
-            .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically
     ) {
-        Column {
-            Text(
-                "Up next",
-                style = MaterialTheme.typography.labelSmall,
-                color = Color.White.copy(alpha = 0.6f)
-            )
-            Text(
-                label.orEmpty(),
-                style = MaterialTheme.typography.bodyMedium,
-                color = Color.White,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        Spacer(Modifier.width(8.dp))
-        Icon(Icons.Rounded.PlayArrow, "Play next", tint = Color.White, modifier = Modifier.size(28.dp))
-        IconButton(onClick = onDismiss) {
-            Icon(Icons.Rounded.Close, "Dismiss", tint = Color.White.copy(alpha = 0.6f))
+        Row(
+            Modifier.padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text(
+                    "Up next",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.6f)
+                )
+                Text(
+                    label.orEmpty(),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Icon(Icons.Rounded.PlayArrow, "Play next", tint = Color.White, modifier = Modifier.size(28.dp))
+            IconButton(onClick = onDismiss) {
+                Icon(Icons.Rounded.Close, "Dismiss", tint = Color.White.copy(alpha = 0.6f))
+            }
         }
     }
 }
@@ -1445,6 +1582,7 @@ private fun InfoRow(label: String, value: String) {
 private fun BoxScope.PlayerSidePanel(
     visible: Boolean,
     title: String,
+    backdrop: BlurBackdrop?,
     onDismiss: () -> Unit,
     content: @Composable ColumnScope.() -> Unit
 ) {
@@ -1456,7 +1594,7 @@ private fun BoxScope.PlayerSidePanel(
         Box(
             Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.5f))
+                .background(Color.Black.copy(alpha = 0.38f))
                 .pointerInput(Unit) { detectTapGestures { onDismiss() } }
         )
     }
@@ -1466,31 +1604,38 @@ private fun BoxScope.PlayerSidePanel(
         exit = slideOutHorizontally(tween(220)) { it } + fadeOut(tween(220)),
         modifier = Modifier.align(Alignment.CenterEnd)
     ) {
-        Column(
-            Modifier
+        PlayerBlurBox(
+            backdrop = backdrop,
+            shape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp),
+            tint = Color(0x9E141419),
+            modifier = Modifier
                 .fillMaxHeight()
                 .width(340.dp)
-                .background(Color(0xD9141419))
                 .statusBarsPadding()
                 .pointerInput(Unit) { detectTapGestures { } }
-                .padding(horizontal = Spacing.md, vertical = Spacing.sm)
         ) {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = Spacing.md, vertical = Spacing.sm)
             ) {
-                Text(
-                    title.uppercase(),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = Color.White.copy(alpha = 0.9f)
-                )
-                IconButton(onClick = onDismiss) {
-                    Icon(Icons.Rounded.Close, "Close", tint = Color.White)
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        title.uppercase(),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color.White.copy(alpha = 0.9f)
+                    )
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, "Close", tint = Color.White)
+                    }
                 }
+                Spacer(Modifier.height(Spacing.xs))
+                content()
             }
-            Spacer(Modifier.height(Spacing.xs))
-            content()
         }
     }
 }

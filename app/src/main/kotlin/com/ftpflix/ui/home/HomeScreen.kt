@@ -29,7 +29,7 @@ import com.ftpflix.data.local.HistoryEntity
 import com.ftpflix.data.model.CatalogEntry
 import com.ftpflix.domain.feed.Shelf
 import com.ftpflix.ui.components.ContinueWatchingRail
-import com.ftpflix.ui.components.GlassTopBar
+import com.ftpflix.ui.components.TopBar
 import com.ftpflix.ui.components.HeroBanner
 import com.ftpflix.ui.components.OfflineBanner
 import com.ftpflix.ui.components.PosterRail
@@ -131,7 +131,7 @@ fun HomeScreen(
                 (-first.offset.toFloat() / (heroHeight * 0.35f)).coerceIn(0f, 1f)
             }
         }
-        GlassTopBar(
+        TopBar(
             title = "FTPFLIX",
             onSearch = onSearch,
             scrolledFraction = scrolledFraction,
