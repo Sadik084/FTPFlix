@@ -34,7 +34,11 @@ class RoarZoneResolver @Inject constructor(
     /** Builds the play URL for a catalog episode that was listed without one. */
     suspend fun hydrate(episode: EpisodeStream, itemId: String): EpisodeStream? {
         val token = api.currentToken() ?: return null
-        val url = api.hlsUrl(itemId, token) ?: return null
+        val url = api.hlsUrl(itemId, token) ?: run {
+            // Cached token expired between plays: re-auth once.
+            val fresh = api.currentToken(force = true) ?: return null
+            api.hlsUrl(itemId, fresh)
+        } ?: return null
         return episode.copy(url = url)
     }
 
@@ -82,21 +86,13 @@ class RoarZoneResolver @Inject constructor(
 
         val known = seasonCount?.coerceIn(1, MAX_SEASONS) ?: MAX_SEASONS
         val episodes = ArrayList<EpisodeStream>()
-        var emptyStreak = 0
         for (season in 1..MAX_SEASONS) {
             val eps = runCatching { api.episodes(seriesId, season) }.getOrDefault(emptyList())
             if (eps.isEmpty()) {
-                if (season < known) {
-                    // No TMDB season count: stop after two empty seasons in a row.
-                    if (seasonCount == null) {
-                        emptyStreak++
-                        if (emptyStreak >= 2) break
-                    }
-                    continue
-                }
-                break
+                // Without a TMDB season count keep scanning, so shows starting late are not cut off.
+                if (season >= known) break
+                continue
             }
-            emptyStreak = 0
             for (ep in eps) {
                 val id = ep.id ?: continue
                 val epNum = ep.indexNumber ?: continue
