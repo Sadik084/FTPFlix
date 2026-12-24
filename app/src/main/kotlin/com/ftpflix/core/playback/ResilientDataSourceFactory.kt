@@ -56,13 +56,15 @@ class ResilientDataSourceFactory(
         }
 
         override fun open(dataSpec: DataSpec): Long {
-            val spool = decider.useSpool(dataSpec.uri.toString())
+            val url = dataSpec.uri.toString()
+            val requestHeaders = headers()
+            val spool = decider.useSpool(url, requestHeaders)
             val tag = if (spool) "spool" else "cache"
             if (loggedPaths.add(tag + "|" + dataSpec.uri)) {
                 Log.i(TAG, "playback path=$tag url=${dataSpec.uri}")
             }
             val d = if (spool) {
-                SpoolDataSource(spoolClient, dir, headers())
+                SpoolDataSource(spoolClient, dir, requestHeaders)
             } else {
                 cacheFactory.createDataSource()
             }
@@ -100,10 +102,14 @@ internal class SpoolDecider(
         if (length > 0) lengths[url] = length
     }
 
-    fun useSpool(url: String): Boolean {
-        if (RangeProbe.verdict(url) != false) return false
+    fun useSpool(url: String, headers: Map<String, String>): Boolean {
+        // HLS/DASH manifests answer 200 to every request; keep them out of the disk spool.
+        val path = url.substringBefore('?').substringBefore('#').lowercase()
+        if (path.endsWith(".m3u8") || path.endsWith(".mpd")) return false
+        if (RangeProbe.verdict(url, headers) != false) return false
         val known = lengths[url]
-        val required = if (known != null) known + MIN_FREE_SPACE else MIN_FREE_SPACE
+        if (known != null && known > RangelessSpool.MAX_SPOOL_BYTES) return false
+        val required = (known ?: 0L) + MIN_FREE_SPACE
         return freeSpace() > required
     }
 

@@ -7,6 +7,7 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSpec
 import okhttp3.OkHttpClient
 import java.io.File
+import java.io.IOException
 
 @OptIn(UnstableApi::class)
 class SpoolDataSource(
@@ -24,7 +25,15 @@ class SpoolDataSource(
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
         uri = dataSpec.uri
-        val s = SpoolRegistry.get(client, dataSpec.uri.toString(), headers, dir).also { it.start() }
+        val url = dataSpec.uri.toString()
+        val s = SpoolRegistry.get(client, url, headers, dir)
+        try {
+            s.start()
+        } catch (e: IOException) {
+            // Drop the dead entry and temp file so the next attempt starts clean.
+            SpoolRegistry.release(url, headers)
+            throw e
+        }
         spool = s
         pos = dataSpec.position
         val total = s.totalLength

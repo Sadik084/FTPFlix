@@ -12,6 +12,9 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
+/** HTTP failure on the spool path, carrying the status code so callers can detect dead URLs. */
+class SpoolHttpException(val code: Int) : IOException("HTTP $code")
+
 @OptIn(UnstableApi::class)
 class RangelessSpool(
     private val client: OkHttpClient,
@@ -35,15 +38,22 @@ class RangelessSpool(
     @Synchronized
     fun start() {
         if (response != null) return
+        if (released) throw IOException("Spool released")
         val builder = Request.Builder().url(url)
         headers.forEach { (k, v) -> builder.header(k, v) }
         val resp = client.newCall(builder.build()).execute()
         if (!resp.isSuccessful) {
+            val code = resp.code
             resp.close()
-            throw IOException("HTTP ${resp.code}")
+            throw SpoolHttpException(code)
+        }
+        val length = resp.body.contentLength()
+        if (length > MAX_SPOOL_BYTES) {
+            resp.close()
+            throw IOException("Spool size limit reached")
         }
         response = resp
-        totalLength = resp.body.contentLength().takeIf { it > 0 } ?: C.LENGTH_UNSET.toLong()
+        totalLength = length.takeIf { it > 0 } ?: C.LENGTH_UNSET.toLong()
         Thread({ pump(resp) }, "SpoolDownloader").apply { isDaemon = true }.start()
     }
 
@@ -56,6 +66,7 @@ class RangelessSpool(
                     if (file.freeSpace < MIN_FREE_DISK_BYTES) throw IOException("Spool disk low")
                     val n = input.read(buf)
                     if (n == -1) break
+                    if (downloaded + n > MAX_SPOOL_BYTES) throw IOException("Spool size limit reached")
                     writer.write(buf, 0, n)
                     lock.withLock {
                         downloaded += n
@@ -94,6 +105,7 @@ class RangelessSpool(
     }
 
     fun release() {
+        if (released) return
         released = true
         lock.withLock { cond.signalAll() }
         runCatching { response?.close() }
@@ -102,8 +114,9 @@ class RangelessSpool(
         file.delete()
     }
 
-    private companion object {
-        const val STALL_TIMEOUT_NANOS = 60_000_000_000L
-        const val MIN_FREE_DISK_BYTES = 64L * 1024 * 1024
+    companion object {
+        const val MAX_SPOOL_BYTES = 4L * 1024 * 1024 * 1024
+        private const val STALL_TIMEOUT_NANOS = 60_000_000_000L
+        private const val MIN_FREE_DISK_BYTES = 128L * 1024 * 1024
     }
 }

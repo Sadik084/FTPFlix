@@ -20,6 +20,7 @@ import androidx.media3.datasource.HttpDataSource
 import com.ftpflix.core.playback.PlayerFactory
 import com.ftpflix.core.playback.RangeProbe
 import com.ftpflix.core.playback.ResilientDataSourceFactory
+import com.ftpflix.core.playback.SpoolHttpException
 import com.ftpflix.core.playback.SpoolRegistry
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -466,6 +467,7 @@ class PlayerViewModel @Inject constructor(
         audioChannels = 0
         containerMime = null
         applyRequestHeaders()
+        SpoolRegistry.releaseAllExcept(SpoolRegistry.key(key, streamHeaders))
         _ui.update { it.copy(
             serverHost = url.host?.takeIf { h -> h.isNotBlank() },
             fileSizeBytes = 0L
@@ -689,6 +691,7 @@ class PlayerViewModel @Inject constructor(
         altAttempts = 0
         altInFlight = false
         mediaKey = ep.url
+        streamHeaders = ep.headers
         lastKnownPositionMs = 0
         everStarted = false
         // Fresh episode: drop the previous item's codec/bitrate history.
@@ -715,6 +718,7 @@ class PlayerViewModel @Inject constructor(
         val epKey = ep.season?.let { s -> ep.episode?.let { e -> "$baseKey#${episodeCode(s, e)}" } } ?: baseKey
         viewModelScope.launch {
             applyRequestHeaders(ep.headers)
+            SpoolRegistry.releaseAllExcept(SpoolRegistry.key(ep.url, ep.headers))
             val resumeMs = history.get(epKey)?.let { saved ->
                 if (!saved.isFinished && saved.positionMs > 0 &&
                     (saved.durationMs == 0L || saved.positionMs < saved.durationMs)
@@ -723,7 +727,7 @@ class PlayerViewModel @Inject constructor(
                 } else 0L
             } ?: 0L
             RangeProbe.warmup(probeClient, ep.url, ep.headers)
-            if (redirectIfDeadUrl(ep.url, resumeMs)) return@launch
+            if (redirectIfDeadUrl(ep.url, resumeMs, ep.headers)) return@launch
             player.setMediaItem(MediaItem.fromUri(ep.url.toUri()))
             if (resumeMs > 0) {
                 player.seekTo(resumeMs)
@@ -1009,6 +1013,7 @@ class PlayerViewModel @Inject constructor(
         latestBandwidthBps = 0L
         everStarted = false
         applyRequestHeaders(headers)
+        SpoolRegistry.releaseAllExcept(SpoolRegistry.key(url, headers))
         _ui.update {
             it.copy(
                 error = null,
@@ -1037,7 +1042,10 @@ class PlayerViewModel @Inject constructor(
         lastKnownPositionMs = positionMs
         latestBandwidthBps = 0L
         everStarted = false
-        mediaKey?.let { warmupRange(it) }
+        mediaKey?.let { key ->
+            SpoolRegistry.releaseAllExcept(SpoolRegistry.key(key, streamHeaders))
+            warmupRange(key)
+        }
         player.clearMediaItems()
         player.setMediaItem(item)
         player.seekTo(positionMs)
@@ -1050,6 +1058,7 @@ class PlayerViewModel @Inject constructor(
         var cause: Throwable? = error
         while (cause != null) {
             if (cause is HttpDataSource.InvalidResponseCodeException && cause.responseCode in DEAD_HTTP_CODES) return true
+            if (cause is SpoolHttpException && cause.code in DEAD_HTTP_CODES) return true
             cause = cause.cause
         }
         return false
@@ -1136,8 +1145,12 @@ class PlayerViewModel @Inject constructor(
     }
 
     /** Routes to an alternate source when the server refuses the URL. */
-    private fun redirectIfDeadUrl(url: String, positionMs: Long = 0L): Boolean {
-        val code = RangeProbe.status(url)
+    private fun redirectIfDeadUrl(
+        url: String,
+        positionMs: Long = 0L,
+        headers: Map<String, String> = streamHeaders,
+    ): Boolean {
+        val code = RangeProbe.status(url, headers)
         if (code == null || code !in DEAD_HTTP_CODES) return false
         rejectedUrls += url
         val gen = loadGeneration
@@ -1239,8 +1252,9 @@ class PlayerViewModel @Inject constructor(
     }
 
     private fun applyRequestHeaders(headers: Map<String, String> = streamHeaders) {
-        httpDataSourceFactory.setDefaultRequestProperties(headers)
-        resilientDataSourceFactory.requestHeaders = headers
+        streamHeaders = headers.toMap()
+        httpDataSourceFactory.setDefaultRequestProperties(streamHeaders)
+        resilientDataSourceFactory.requestHeaders = streamHeaders
     }
 
     private fun warmupRange(url: String, headers: Map<String, String> = streamHeaders) {

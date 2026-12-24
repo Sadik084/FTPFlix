@@ -15,18 +15,23 @@ object RangeProbe {
     private val verdicts = ConcurrentHashMap<String, Verdict>()
     private val statuses = ConcurrentHashMap<String, Status>()
 
+    /** Request headers are part of the identity: same URL with other headers can answer differently. */
+    private fun key(url: String, headers: Map<String, String>): String =
+        if (headers.isEmpty()) url
+        else url + "|" + headers.toSortedMap().entries.joinToString(";") { "${it.key}=${it.value}" }
+
     private fun fresh(v: Verdict?): Boolean = v != null && System.currentTimeMillis() - v.atMillis <= TTL_MILLIS
 
     private fun fresh(s: Status?): Boolean = s != null && System.currentTimeMillis() - s.atMillis <= TTL_MILLIS
 
-    fun verdict(url: String): Boolean? {
-        val v = verdicts[url] ?: return null
+    fun verdict(url: String, headers: Map<String, String> = emptyMap()): Boolean? {
+        val v = verdicts[key(url, headers)] ?: return null
         if (!fresh(v)) return null
         return v.supportsRange
     }
 
-    fun status(url: String): Int? {
-        val s = statuses[url] ?: return null
+    fun status(url: String, headers: Map<String, String> = emptyMap()): Int? {
+        val s = statuses[key(url, headers)] ?: return null
         if (!fresh(s)) return null
         return s.code
     }
@@ -38,11 +43,12 @@ object RangeProbe {
     }
 
     suspend fun warmup(client: OkHttpClient, url: String, headers: Map<String, String>) {
-        if (fresh(verdicts[url]) && fresh(statuses[url])) return
+        val cacheKey = key(url, headers)
+        if (fresh(verdicts[cacheKey]) && fresh(statuses[cacheKey])) return
         val result = withContext(Dispatchers.IO) { probe(client, url, headers) } ?: return
         val now = System.currentTimeMillis()
-        result.supportsRange?.let { verdicts[url] = Verdict(it, now) }
-        statuses[url] = Status(result.code, now)
+        result.supportsRange?.let { verdicts[cacheKey] = Verdict(it, now) }
+        statuses[cacheKey] = Status(result.code, now)
         evictIfNeeded()
     }
 
