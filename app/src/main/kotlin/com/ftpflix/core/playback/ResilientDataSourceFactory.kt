@@ -6,7 +6,6 @@ import android.util.Log
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
-import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import okhttp3.OkHttpClient
 import java.io.File
@@ -17,7 +16,7 @@ import java.util.concurrent.TimeUnit
 @OptIn(UnstableApi::class)
 class ResilientDataSourceFactory(
     private val context: Context,
-    upstream: HttpDataSource.Factory,
+    upstream: DataSource.Factory,
     okHttp: OkHttpClient,
 ) : DataSource.Factory {
 

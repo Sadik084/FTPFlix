@@ -1,5 +1,6 @@
 package com.ftpflix.ui.player
 
+import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
@@ -9,12 +10,14 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import com.ftpflix.core.playback.PlayerFactory
@@ -42,7 +45,6 @@ import com.ftpflix.sources.resolve.withTmdbSeasons
 import com.ftpflix.sources.roarzone.RoarZoneResolver
 import com.ftpflix.ui.components.isUpcoming
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
 import com.ftpflix.ui.navigation.PlayerRoute
 import androidx.navigation.toRoute
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -61,6 +63,9 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -141,13 +146,19 @@ class PlayerViewModel @Inject constructor(
         setEnableDecoderFallback(true)
     }
 
-    // Long read timeout: large direct streams can delay before the first byte.
-    private val httpDataSourceFactory = DefaultHttpDataSource.Factory()
-        .setConnectTimeoutMs(8_000)
-        .setReadTimeoutMs(READ_TIMEOUT_MS)
-        .setAllowCrossProtocolRedirects(true)
+    // Fresh HTTP data source per load with a header snapshot: no shared mutable factory state.
+    private val upstreamDataSourceFactory = object : DataSource.Factory {
+        override fun createDataSource(): DataSource =
+            DefaultHttpDataSource.Factory()
+                .setConnectTimeoutMs(8_000)
+                .setReadTimeoutMs(READ_TIMEOUT_MS)
+                // No HTTPS -> HTTP downgrade on redirects.
+                .setAllowCrossProtocolRedirects(false)
+                .setDefaultRequestProperties(streamHeaders)
+                .createDataSource()
+    }
 
-    private val resilientDataSourceFactory = ResilientDataSourceFactory(ctx, httpDataSourceFactory, okHttp)
+    private val resilientDataSourceFactory = ResilientDataSourceFactory(ctx, upstreamDataSourceFactory, okHttp)
 
     private val probeClient = okHttp.newBuilder()
         .connectTimeout(1500, TimeUnit.MILLISECONDS)
@@ -156,9 +167,17 @@ class PlayerViewModel @Inject constructor(
 
     private val json = Json { ignoreUnknownKeys = true }
 
+    private val audioAttributes = AudioAttributes.Builder()
+        .setUsage(C.USAGE_MEDIA)
+        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+        .build()
+
     val player: ExoPlayer = ExoPlayer.Builder(ctx, renderersFactory)
         .setMediaSourceFactory(DefaultMediaSourceFactory(resilientDataSourceFactory))
         .setLoadControl(PlayerFactory.loadControl())
+        // Take audio focus from other apps and pause when headphones disconnect.
+        .setAudioAttributes(audioAttributes, true)
+        .setHandleAudioBecomingNoisy(true)
         .build()
 
     init {
@@ -169,9 +188,12 @@ class PlayerViewModel @Inject constructor(
             .build()
         // Fit modes size the surface; the renderer just fills it (V3).
         player.videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
-        // Cap source resolution so high-bitrate MKVs stay within low-end buffers.
+        // Low-RAM devices keep the 1080p cap; others can pick 4K tracks.
+        val lowRam = (ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true
+        val maxWidth = if (lowRam) LOW_RAM_MAX_WIDTH else MAX_VIDEO_WIDTH
+        val maxHeight = if (lowRam) LOW_RAM_MAX_HEIGHT else MAX_VIDEO_HEIGHT
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-            .setMaxVideoSize(MAX_VIDEO_WIDTH, MAX_VIDEO_HEIGHT)
+            .setMaxVideoSize(maxWidth, maxHeight)
             .build()
 
         // The bandwidth meter feeds the stats graph's bitrate sparkline.
@@ -246,6 +268,7 @@ class PlayerViewModel @Inject constructor(
 
     // Source of truth for position; ExoPlayer can read 0 during a failed seek/stall.
     @Volatile private var lastKnownPositionMs = 0L
+    private val saveMutex = Mutex()
 
     /** The larger of the player's live position and the last known good position. */
     private fun bestKnownPositionMs(): Long = maxOf(player.currentPosition, lastKnownPositionMs)
@@ -398,21 +421,32 @@ class PlayerViewModel @Inject constructor(
             }
         })
 
-        // Switch sources when buffering makes no byte progress for a while.
+        // Switch sources when buffering makes no progress for a while (also mid-playback).
         viewModelScope.launch {
             var stallSinceMs = -1L
+            var lastPosition = -1L
+            var lastBuffered = -1L
             while (isActive) {
                 delay(1_000)
-                if (everStarted ||
-                    (player.playbackState != Player.STATE_BUFFERING && player.playbackState != Player.STATE_IDLE) ||
-                    altInFlight || latestBandwidthBps > 0L
-                ) {
+                val buffering = player.playbackState == Player.STATE_BUFFERING ||
+                    (player.playbackState == Player.STATE_IDLE && player.playWhenReady)
+                if (!buffering || altInFlight || !player.playWhenReady) {
                     stallSinceMs = -1L
+                    lastPosition = -1L
+                    lastBuffered = -1L
+                    continue
+                }
+                val position = player.currentPosition
+                val buffered = player.bufferedPosition
+                if (position != lastPosition || buffered != lastBuffered) {
+                    lastPosition = position
+                    lastBuffered = buffered
+                    stallSinceMs = SystemClock.elapsedRealtime()
                     continue
                 }
                 if (stallSinceMs < 0) {
                     stallSinceMs = SystemClock.elapsedRealtime()
-                    Log.i(TAG, "stall: buffering without bytes; will switch after ${STALL_SWITCH_MS}ms")
+                    Log.i(TAG, "stall: buffering without progress; will switch after ${STALL_SWITCH_MS}ms")
                 } else if (SystemClock.elapsedRealtime() - stallSinceMs >= STALL_SWITCH_MS) {
                     Log.i(TAG, "stall: switching source after ${STALL_SWITCH_MS}ms")
                     stallSinceMs = -1L
@@ -473,17 +507,9 @@ class PlayerViewModel @Inject constructor(
             fileSizeBytes = 0L
         ) }
         player.setMediaItem(MediaItem.fromUri(url))
+        val gen = loadGeneration
+        // Start immediately: only the local history read happens before prepare().
         viewModelScope.launch {
-            // Size probe runs concurrently; the dead-URL check reuses the warmup status.
-            val size = async(Dispatchers.IO) {
-                runCatching { httpProbe.contentLength(key, streamHeaders) }.getOrNull()
-            }
-            RangeProbe.warmup(probeClient, key, streamHeaders)
-            if (redirectIfDeadUrl(key)) return@launch
-            val length = size.await()
-            resilientDataSourceFactory.noteLength(key, length ?: 0L)
-            _ui.update { it.copy(fileSizeBytes = length ?: 0L) }
-            // Resolve the resume position before any source redirect so alternates don't restart.
             val resume = resumeKey()
             val resumeMs = history.get(resume)?.let { saved ->
                 if (!saved.isFinished && saved.positionMs > 0 &&
@@ -492,6 +518,7 @@ class PlayerViewModel @Inject constructor(
                     saved.positionMs
                 } else 0L
             } ?: 0L
+            if (gen != loadGeneration) return@launch
             if (redirectIfDeadUrl(key, resumeMs)) return@launch
             if (resumeMs > 0) {
                 player.seekTo(resumeMs)
@@ -500,6 +527,18 @@ class PlayerViewModel @Inject constructor(
             player.prepare()
             player.playWhenReady = true
             rebuildSeriesSessionIfNeeded()
+        }
+        // Size and range probes run in the background; they never block playback start.
+        viewModelScope.launch {
+            val headers = streamHeaders
+            val length = withContext(Dispatchers.IO) {
+                runCatching { httpProbe.contentLength(key, headers) }.getOrNull()
+            }
+            if (length != null && gen == loadGeneration) {
+                resilientDataSourceFactory.noteLength(key, length)
+                _ui.update { it.copy(fileSizeBytes = length) }
+            }
+            withContext(Dispatchers.IO) { RangeProbe.warmup(probeClient, key, headers) }
         }
     }
 
@@ -593,12 +632,10 @@ class PlayerViewModel @Inject constructor(
     /** Persists the current position; called on pause, background stop and exit. */
     fun saveProgressNow() {
         val key = mediaKey ?: return
-        // ExoPlayer must only be touched on the main thread: capture values here, let the IO scope touch Room only (crash fix).
+        // ExoPlayer must only be touched on the main thread: capture everything before the IO write.
         val position = bestKnownPositionMs()
         val duration = player.duration.coerceAtLeast(0L)
-        // Save even at position 0 so a buffering exit still lands in history; skip only when nothing loaded.
         if (position <= 0L && duration <= 0L) return
-        // Title and episode label are stored separately; the title is what series re-resolution needs on Continue-Watching resume.
         val title = displayTitle.ifBlank {
             runCatching { Uri.decode(key.toUri().lastPathSegment ?: "") }
                 .getOrDefault("")
@@ -607,19 +644,30 @@ class PlayerViewModel @Inject constructor(
         val epLabel = currentEpisodeLabel().ifBlank { null }
         val content = contentKey.ifBlank { key }
         val historyKey = resumeKey()
+        val poster = displayPosterUrl
+        val year = displayYear
+        val headersJson = runCatching { json.encodeToString(streamHeaders.toMap()) }.getOrNull()
         persistScope.launch {
-            history.save(
-                mediaKey = historyKey,
-                groupKey = content,
-                title = title,
-                posterUrl = displayPosterUrl,
-                streamUrl = key,
-                positionMs = position,
-                durationMs = duration,
-                episodeLabel = epLabel,
-                streamHeaders = runCatching { json.encodeToString(streamHeaders) }.getOrNull(),
-                year = displayYear,
-            )
+            // Serialized writer: an older position never overwrites a newer one.
+            saveMutex.withLock {
+                // Never replace real progress with a 0 readout; still record a new buffering entry.
+                if (position <= 0L) {
+                    val existing = history.get(historyKey)
+                    if (existing != null && existing.positionMs > 0L) return@withLock
+                }
+                history.save(
+                    mediaKey = historyKey,
+                    groupKey = content,
+                    title = title,
+                    posterUrl = poster,
+                    streamUrl = key,
+                    positionMs = position,
+                    durationMs = duration,
+                    episodeLabel = epLabel,
+                    streamHeaders = headersJson,
+                    year = year,
+                )
+            }
         }
     }
 
@@ -716,6 +764,7 @@ class PlayerViewModel @Inject constructor(
         resetVideoSize()
         val baseKey = contentKey.ifBlank { ep.url }
         val epKey = ep.season?.let { s -> ep.episode?.let { e -> "$baseKey#${episodeCode(s, e)}" } } ?: baseKey
+        val gen = loadGeneration
         viewModelScope.launch {
             applyRequestHeaders(ep.headers)
             SpoolRegistry.releaseAllExcept(SpoolRegistry.key(ep.url, ep.headers))
@@ -726,7 +775,7 @@ class PlayerViewModel @Inject constructor(
                     saved.positionMs
                 } else 0L
             } ?: 0L
-            RangeProbe.warmup(probeClient, ep.url, ep.headers)
+            if (gen != loadGeneration) return@launch
             if (redirectIfDeadUrl(ep.url, resumeMs, ep.headers)) return@launch
             player.setMediaItem(MediaItem.fromUri(ep.url.toUri()))
             if (resumeMs > 0) {
@@ -735,6 +784,17 @@ class PlayerViewModel @Inject constructor(
             }
             player.prepare()
             player.playWhenReady = true
+        }
+        viewModelScope.launch {
+            val headers = ep.headers
+            val length = withContext(Dispatchers.IO) {
+                runCatching { httpProbe.contentLength(ep.url, headers) }.getOrNull()
+            }
+            if (length != null && gen == loadGeneration) {
+                resilientDataSourceFactory.noteLength(ep.url, length)
+                _ui.update { it.copy(fileSizeBytes = length) }
+            }
+            withContext(Dispatchers.IO) { RangeProbe.warmup(probeClient, ep.url, headers) }
         }
     }
 
@@ -1253,7 +1313,6 @@ class PlayerViewModel @Inject constructor(
 
     private fun applyRequestHeaders(headers: Map<String, String> = streamHeaders) {
         streamHeaders = headers.toMap()
-        httpDataSourceFactory.setDefaultRequestProperties(streamHeaders)
         resilientDataSourceFactory.requestHeaders = streamHeaders
     }
 
@@ -1271,9 +1330,11 @@ class PlayerViewModel @Inject constructor(
     private companion object {
         const val NEXT_UP_WINDOW_MS = 75_000L
         const val READ_TIMEOUT_MS = 25_000
-        const val MAX_BITRATE_SAMPLES = 120
-        const val MAX_VIDEO_WIDTH = 1920
-        const val MAX_VIDEO_HEIGHT = 1080
+        private const val MAX_BITRATE_SAMPLES = 120
+        const val MAX_VIDEO_WIDTH = 3840
+        const val MAX_VIDEO_HEIGHT = 2160
+        const val LOW_RAM_MAX_WIDTH = 1920
+        const val LOW_RAM_MAX_HEIGHT = 1080
         private val DEAD_HTTP_CODES = setOf(401, 403, 404, 410)
         private const val TAG = "PlayerViewModel"
         /** Decoder-related PlaybackException codes (video/audio codec failures, not network). */

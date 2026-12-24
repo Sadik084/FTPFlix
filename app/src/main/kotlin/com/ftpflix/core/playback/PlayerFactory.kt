@@ -25,8 +25,9 @@ object PlayerFactory {
 
     fun loadControl() = DefaultLoadControl.Builder()
         .setBufferDurationsMs(10_000, 25_000, 2_000, 4_000)
-        .setTargetBufferBytes(20 * 1024 * 1024)
-        .setPrioritizeTimeOverSizeThresholds(false)
+        // HD streams are 10-25 Mbps; a 20 MB byte cap stalled them every few seconds.
+        .setTargetBufferBytes(128 * 1024 * 1024)
+        .setPrioritizeTimeOverSizeThresholds(true)
         .build()
 
     fun cacheDataSourceFactory(ctx: Context, upstream: DataSource.Factory): DataSource.Factory {
