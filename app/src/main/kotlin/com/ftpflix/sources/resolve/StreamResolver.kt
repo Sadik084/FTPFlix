@@ -123,14 +123,15 @@ class StreamResolver @Inject constructor(
                 val fresh = (entity != null) && ((System.currentTimeMillis() - entity.resolvedAt) <= ttl)
                 val hostEnabled = (entity == null) || isHostEnabled(entity.host)
                 val cachedHeaders = decodeHeaders(entity?.headers)
-                val alive = entity == null || httpProbe.headOk(entity.url, cachedHeaders)
-                if ((entity != null) && fresh && hostEnabled && alive) {
+                // Trust a fresh cached URL: the player re-resolves on 401/403/404, so resolving
+                // does not wait on a probe that presigned hosts often reject.
+                if ((entity != null) && fresh && hostEnabled) {
                     Log.d(TAG, "Room cache hit for '$title' (${System.currentTimeMillis() - startedAt} ms)")
                     val cached = ResolvedStream(entity.url, entity.host, entity.sizeDisplay, cachedHeaders)
                     l1ResolveCache.put(cacheKey, cached)
                     return cached
                 }
-                if (entity != null) Log.d(TAG, "Cached URL stale/dead/disabled for '$title'; re-resolving")
+                if (entity != null) Log.d(TAG, "Cached URL stale/disabled for '$title'; re-resolving")
             }
         }
 
