@@ -152,6 +152,7 @@ class DetailsViewModel @Inject constructor(
             val title = meta?.title
             if (title != null) {
                 if (meta.kind == "series") {
+                    if (playbackSession.contentKey != key) playbackSession.clear()
                     ensureSeriesCatalog(StreamSource.AUTO)
                 } else {
                     // Stale series data must not leak into a movie playback.
@@ -551,7 +552,7 @@ class DetailsViewModel @Inject constructor(
             ?: "Episode ${episode.episode ?: ""}"
         val code = "S" + (episode.season ?: 0).toString().padStart(2, '0') +
             "E" + (episode.episode ?: 0).toString().padStart(2, '0')
-        val episodeTitle = "$code  •  $name"
+        val episodeTitle = "$code \u00b7 $name"
         return PlayRequest(
             mediaKey = url,
             contentKey = uiContentKey,

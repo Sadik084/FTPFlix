@@ -207,6 +207,7 @@ class PlayerViewModel @Inject constructor(
 
     val hasEpisodes: Boolean get() = playbackSession.hasEpisodes
     val playbackEpisodes: List<EpisodeStream> get() = playbackSession.episodes
+    val sessionRevision: StateFlow<Int> = playbackSession.revision
 
     private var progressLoop: Job? = null
     private var controlsVisible = true
@@ -260,6 +261,11 @@ class PlayerViewModel @Inject constructor(
         displayYear = route?.year?.takeIf { it > 0 }
         streamHeaders = runCatching { json.decodeFromString<Map<String, String>>(route?.headers.orEmpty()) }
             .getOrDefault(emptyMap())
+        // Scope the shared session to this open: movies clear it, and an episode from another
+        // show must not inherit stale episodes, index or next-up state.
+        if (displayEpisodeLabel.isBlank() || playbackSession.contentKey != contentKey) {
+            playbackSession.clear()
+        }
         _episodeIndex.value = playbackSession.currentIndex
         _ui.update {
             it.copy(title = initialTitle())
@@ -515,7 +521,9 @@ class PlayerViewModel @Inject constructor(
 
     // Rebuild the session when an episode launches straight from Continue Watching (session is memory-only).
     private suspend fun rebuildSeriesSessionIfNeeded() {
-        if (playbackSession.hasEpisodes || displayEpisodeLabel.isBlank()) return
+        if (displayEpisodeLabel.isBlank()) return
+        if (playbackSession.hasEpisodes && playbackSession.contentKey == contentKey) return
+        if (playbackSession.contentKey != contentKey) playbackSession.clear()
         val title = displayTitle.ifBlank { return }
         val meta = resolveMetadata()
         val catalog = try {
@@ -738,6 +746,7 @@ class PlayerViewModel @Inject constructor(
     // TMDB-only episode: find a stream, patch the session, then play.
     private fun resolveAndPlayEpisode(index: Int) {
         loadGeneration++
+        val gen = loadGeneration
         val ep = playbackSession.episodes.getOrNull(index) ?: return
         _ui.update {
             it.copy(
@@ -761,6 +770,8 @@ class PlayerViewModel @Inject constructor(
                 failedUrl = "",
                 exclude = emptySet(),
             )
+            // User picked another episode or item while this resolve was running.
+            if (gen != loadGeneration) return@launch
             if (resolved == null) {
                 _ui.update {
                     it.copy(buffering = false, error = "No source has this episode yet.")

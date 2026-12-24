@@ -219,6 +219,8 @@ fun PlayerScreen(
     val stats by vm.stats.collectAsStateWithLifecycle()
     val showNextUp by vm.showNextUp.collectAsStateWithLifecycle()
     val currentEpisodeIndex by vm.currentEpisodeIndex.collectAsStateWithLifecycle()
+    val sessionRevision by vm.sessionRevision.collectAsStateWithLifecycle()
+    val hasEpisodes = remember(sessionRevision) { vm.hasEpisodes }
     var controlsVisible by remember { mutableStateOf(value = true) }
     var openPanel by remember { mutableStateOf<Panel?>(null) }
     var gestureHud by remember { mutableStateOf<GestureHud?>(null) }
@@ -759,7 +761,7 @@ fun PlayerScreen(
                         ) {
                             GlassPill(Icons.Rounded.GraphicEq, "Audio", backdrop = blurBackdropState) { openPanel = Panel.Audio }
                             GlassPill(Icons.Rounded.Subtitles, "Subs", backdrop = blurBackdropState) { openPanel = Panel.Subs }
-                            if (vm.hasEpisodes) {
+                            if (hasEpisodes) {
                                 GlassPill(
                                     Icons.AutoMirrored.Rounded.PlaylistPlay, "Episodes",
                                     backdrop = blurBackdropState
@@ -876,7 +878,7 @@ fun PlayerScreen(
                 .padding(end = Spacing.lg, bottom = 130.dp)
         ) {
             NextUpPill(
-                label = vm.nextEpisodeLabel(),
+                label = remember(sessionRevision) { vm.nextEpisodeLabel() },
                 backdrop = blurBackdropState,
                 onPlay = { vm.playNextEpisode() },
                 onDismiss = { vm.dismissNextUp() }
@@ -1266,7 +1268,8 @@ private fun EpisodesPanelContent(
     currentIndex: Int,
     onPlayEpisode: (Int) -> Unit
 ) {
-    val episodes = vm.playbackEpisodes
+    val revision by vm.sessionRevision.collectAsStateWithLifecycle()
+    val episodes = remember(revision) { vm.playbackEpisodes }
     val seasons = remember(episodes) {
         episodes.asSequence().mapNotNull { it.season }.distinct().sorted().toList()
     }
