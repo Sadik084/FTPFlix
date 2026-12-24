@@ -1,5 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Stream sources may serve plain HTTP. -->
-    <base-config cleartextTrafficPermitted="true" />
+    <!-- HTTPS only by default; plain HTTP is allowed only for the configured source hosts. -->
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">circleftp.net</domain>
+        <domain includeSubdomains="true">roarzone.net</domain>
+        <domain includeSubdomains="true">thevolecitor.qzz.io</domain>
+        <domain includeSubdomains="true">stravo.site</domain>
+    </domain-config>
 </network-security-config>
