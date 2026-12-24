@@ -1,4 +1,4 @@
-package com.ftpflix.ui.player
+package com.ftpflix.ui.components
 
 import android.graphics.Bitmap
 import android.os.Handler
@@ -32,9 +32,10 @@ import androidx.compose.ui.unit.IntSize
 import com.ftpflix.blur.BlurEngineConfig
 import com.ftpflix.blur.KawaseBlurView
 import com.ftpflix.blur.Quality
+import com.ftpflix.core.config.BlurQuality
 import kotlin.math.roundToInt
 
-/** Captured video frame plus where it sits on screen, in Compose root pixels. */
+/** Captured frame plus where it sits on screen, in Compose root pixels. */
 data class BlurSourceFrame(
     val bitmap: Bitmap,
     val left: Float,
@@ -52,29 +53,36 @@ data class BlurBackdrop(
     val height: Float,
 )
 
+fun BlurQuality.toEngineQuality(): Quality = when (this) {
+    BlurQuality.AUTO -> Quality.AUTO
+    BlurQuality.LOW -> Quality.LOW
+    BlurQuality.MEDIUM -> Quality.MEDIUM
+    BlurQuality.HIGH -> Quality.HIGH
+}
+
 /** Runs the GPU blur engine once per captured frame and returns a positioned backdrop. */
 @Composable
-fun rememberBlurredBackdrop(frame: BlurSourceFrame?): BlurBackdrop? {
+fun rememberBlurredBackdrop(
+    frame: BlurSourceFrame?,
+    config: BlurEngineConfig,
+    enabled: Boolean = true,
+): BlurBackdrop? {
     val context = LocalContext.current
     val engine = remember {
         KawaseBlurView(context).apply {
-            applyConfig(
-                BlurEngineConfig(
-                    strength = 0.85f,
-                    quality = Quality.HIGH,
-                    saturation = 1.2f,
-                    brightness = 0.96f,
-                    tintColor = 0x14FFFFFF,
-                )
-            )
+            applyConfig(config)
             startEngine()
         }
     }
     DisposableEffect(Unit) {
         onDispose { engine.release() }
     }
+    LaunchedEffect(config) {
+        engine.applyConfig(config)
+    }
     var backdrop by remember { mutableStateOf<BlurBackdrop?>(null) }
-    LaunchedEffect(frame) {
+    LaunchedEffect(frame, enabled) {
+        if (!enabled) return@LaunchedEffect
         val source = frame ?: return@LaunchedEffect
         engine.setSource(source.bitmap)
         engine.snapshot { blurred ->
@@ -90,12 +98,12 @@ fun rememberBlurredBackdrop(frame: BlurSourceFrame?): BlurBackdrop? {
             }
         }
     }
-    return backdrop
+    return if (enabled) backdrop else null
 }
 
 /** Frosted glass container: clips the GPU-blurred frame to [shape], then lays [tint] over it. */
 @Composable
-fun PlayerBlurBox(
+fun GlassBox(
     backdrop: BlurBackdrop?,
     modifier: Modifier = Modifier,
     shape: Shape = RectangleShape,

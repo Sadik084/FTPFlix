@@ -24,6 +24,8 @@ import com.ftpflix.core.playback.SpoolRegistry
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import com.ftpflix.core.config.AppearanceConfig
+import com.ftpflix.core.config.AppearanceSettings
 import com.ftpflix.core.config.FitMode
 import com.ftpflix.core.config.PlaybackSettings
 import com.ftpflix.core.util.StreamMeta
@@ -49,9 +51,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -120,6 +124,7 @@ class PlayerViewModel @Inject constructor(
     okHttp: OkHttpClient,
     private val playbackSession: PlaybackSession,
     private val playbackSettings: PlaybackSettings,
+    private val appearanceSettings: AppearanceSettings,
     savedState: SavedStateHandle,
 ) : ViewModel() {
 
@@ -183,6 +188,10 @@ class PlayerViewModel @Inject constructor(
 
     private val _ui = MutableStateFlow(PlayerUi())
     val ui: StateFlow<PlayerUi> = _ui.asStateFlow()
+
+    /** Live appearance settings; player glass blur follows them immediately. */
+    val appearance: StateFlow<AppearanceConfig> = appearanceSettings.config
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppearanceConfig())
 
     private val _progress = MutableStateFlow(Progress())
     val progress: StateFlow<Progress> = _progress.asStateFlow()

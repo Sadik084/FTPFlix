@@ -35,9 +35,9 @@ private val FtpDarkScheme = darkColorScheme(
     onError = FtpColors.OnPrimary,
 )
 
-/** Android 12+ follows the wallpaper via [dynamicDarkColorScheme]; the old artwork-accent lerp was dropped because it overrode the user's palette. */
+/** Android 12+ follows the wallpaper via [dynamicDarkColorScheme] when [dynamicColor] is on; the old artwork-accent lerp was dropped because it overrode the user's palette. */
 @Composable
-fun FtpFlixTheme(content: @Composable () -> Unit) {
+fun FtpFlixTheme(dynamicColor: Boolean = true, content: @Composable () -> Unit) {
     val context = LocalContext.current
 
     // Dynamic color extraction decodes the wallpaper bitmap on the calling thread.
@@ -45,8 +45,8 @@ fun FtpFlixTheme(content: @Composable () -> Unit) {
     // multi-second main-thread stalls on cold start); the dark palette is shown
     // immediately and replaced when the dynamic scheme is ready.
     var scheme by remember { mutableStateOf(FtpDarkScheme) }
-    LaunchedEffect(context) {
-        scheme = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    LaunchedEffect(context, dynamicColor) {
+        scheme = if (dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             withContext(Dispatchers.Default) { dynamicDarkColorScheme(context) }
         } else {
             FtpDarkScheme

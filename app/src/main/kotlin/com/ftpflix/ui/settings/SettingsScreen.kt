@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -99,6 +100,7 @@ import kotlin.math.roundToInt
 @Composable
 fun SettingsScreen(
     onOpenHistory: () -> Unit = {},
+    onOpenAppearance: () -> Unit = {},
     vm: SettingsViewModel = hiltViewModel(),
 ) {
     val (busy, message, historyCount, sourceOrder, enabledSources) =
@@ -139,6 +141,19 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+
+            SectionLabel("Appearance")
+            GroupCard {
+                SettingsRow(
+                    icon = Icons.Rounded.Palette,
+                    title = "Appearance",
+                    subtitle = "Glass blur, bottom navigation & colors",
+                    badge = "Open",
+                    onClick = onOpenAppearance,
+                )
+            }
+
+            Spacer(Modifier.height(Spacing.xl))
 
             SectionLabel("Watch History & Activity")
             GroupCard {

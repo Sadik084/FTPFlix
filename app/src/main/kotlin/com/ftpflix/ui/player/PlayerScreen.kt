@@ -12,6 +12,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import com.ftpflix.BuildConfig
 import com.ftpflix.blur.BlurDebugState
+import com.ftpflix.blur.BlurEngineConfig
 import com.ftpflix.blur.BlurSnapshots
 import com.ftpflix.blur.KawaseBlurView
 import androidx.compose.animation.AnimatedVisibility
@@ -133,10 +134,15 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.compose.PlayerSurface
 import com.ftpflix.core.config.FitMode
 import com.ftpflix.core.util.formatBytes
+import com.ftpflix.ui.components.BlurBackdrop
+import com.ftpflix.ui.components.BlurSourceFrame
 import com.ftpflix.ui.components.ErrorState
+import com.ftpflix.ui.components.GlassBox
 import com.ftpflix.ui.components.RefreshRate
 import com.ftpflix.ui.components.UpcomingTag
 import com.ftpflix.ui.components.formatAirDate
+import com.ftpflix.ui.components.rememberBlurredBackdrop
+import com.ftpflix.ui.components.toEngineQuality
 import com.ftpflix.ui.theme.Spacing
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -215,8 +221,18 @@ fun PlayerScreen(
     var seekDragging by remember { mutableStateOf(value = false) }
     var brightnessValue by remember { mutableFloatStateOf(0.5f) }
     var volumeValue by remember { mutableFloatStateOf(0.5f) }
+    val appearance by vm.appearance.collectAsStateWithLifecycle()
+    val blurConfig = remember(appearance.blurStrength, appearance.blurQuality) {
+        BlurEngineConfig(
+            strength = appearance.blurStrength,
+            quality = appearance.blurQuality.toEngineQuality(),
+            saturation = 1.2f,
+            brightness = 0.98f,
+            tintColor = 0x12FFFFFF,
+        )
+    }
     var backdropFrame by remember { mutableStateOf<BlurSourceFrame?>(null) }
-    val blurredBackdrop = rememberBlurredBackdrop(backdropFrame)
+    val blurredBackdrop = rememberBlurredBackdrop(backdropFrame, blurConfig, appearance.blurEnabled)
     var capturingBackdrop by remember { mutableStateOf(false) }
     var firstFrame by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -340,7 +356,7 @@ fun PlayerScreen(
         if (firstFrame && (controlsVisible || showNextUp)) {
             captureBackdrop()
             while (controlsVisible || showNextUp) {
-                delay(1200.milliseconds)
+                delay(280.milliseconds)
                 captureBackdrop()
             }
         }
@@ -535,7 +551,7 @@ fun PlayerScreen(
         }
 
         ui.notice?.let { notice ->
-            PlayerBlurBox(
+            GlassBox(
                 backdrop = blurredBackdrop,
                 shape = RoundedCornerShape(50),
                 tint = Color.Black.copy(alpha = 0.45f),
@@ -731,7 +747,7 @@ fun PlayerScreen(
                         detectTapGestures { controlsVisible = !controlsVisible }
                     }
             ) {
-                PlayerBlurBox(
+                GlassBox(
                     backdrop = blurredBackdrop,
                     shape = RoundedCornerShape(50),
                     tint = GlassFillActive,
@@ -839,7 +855,7 @@ private fun GlassCircleButton(
     emphasized: Boolean = false,
     onClick: () -> Unit
 ) {
-    PlayerBlurBox(
+    GlassBox(
         backdrop = backdrop,
         shape = CircleShape,
         tint = if (emphasized) GlassFillActive else GlassFill,
@@ -861,7 +877,7 @@ private fun GlassPill(
     backdrop: BlurBackdrop?,
     onClick: () -> Unit
 ) {
-    PlayerBlurBox(
+    GlassBox(
         backdrop = backdrop,
         shape = RoundedCornerShape(50),
         tint = GlassFill,
@@ -936,7 +952,7 @@ private fun VerticalGestureSlider(
 
 @Composable
 private fun PercentChip(backdrop: BlurBackdrop?, percent: Int, modifier: Modifier = Modifier) {
-    PlayerBlurBox(
+    GlassBox(
         backdrop = backdrop,
         shape = RoundedCornerShape(50),
         tint = GlassFill,
@@ -1058,7 +1074,7 @@ private fun SeekPulseOverlay(
         alpha.animateTo(0f, tween(450))
         onDone()
     }
-    PlayerBlurBox(
+    GlassBox(
         backdrop = backdrop,
         shape = CircleShape,
         tint = Color.White.copy(alpha = 0.16f),
@@ -1113,7 +1129,7 @@ private fun SubtitleOverlay(player: Player, backdrop: BlurBackdrop?, modifier: M
         cues.forEach { cue ->
             val text = cue.text?.toString().orEmpty()
             if (text.isBlank()) return@forEach
-            PlayerBlurBox(
+            GlassBox(
                 backdrop = backdrop,
                 shape = RoundedCornerShape(6.dp),
                 tint = Color.Black.copy(alpha = 0.42f),
@@ -1288,7 +1304,7 @@ private fun SeasonChip(label: String, selected: Boolean, onClick: () -> Unit) {
 /** Netflix-style "Up next" pill shown near the end of an episode. */
 @Composable
 private fun NextUpPill(label: String?, backdrop: BlurBackdrop?, onPlay: () -> Unit, onDismiss: () -> Unit) {
-    PlayerBlurBox(
+    GlassBox(
         backdrop = backdrop,
         shape = RoundedCornerShape(20.dp),
         tint = Color.Black.copy(alpha = 0.42f),
@@ -1604,7 +1620,7 @@ private fun BoxScope.PlayerSidePanel(
         exit = slideOutHorizontally(tween(220)) { it } + fadeOut(tween(220)),
         modifier = Modifier.align(Alignment.CenterEnd)
     ) {
-        PlayerBlurBox(
+        GlassBox(
             backdrop = backdrop,
             shape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp),
             tint = Color(0x9E141419),

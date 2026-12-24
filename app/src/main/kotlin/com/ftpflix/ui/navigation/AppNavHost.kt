@@ -1,10 +1,14 @@
 package com.ftpflix.ui.navigation
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bookmarks
@@ -12,17 +16,16 @@ import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.VideoLibrary
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffold
-import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffoldValue
-import androidx.compose.material3.adaptive.navigationsuite.rememberNavigationSuiteScaffoldState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.lifecycle.Lifecycle
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -33,8 +36,15 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
+import com.ftpflix.core.config.AppearanceConfig
+import com.ftpflix.core.config.NavBarStyle
 import com.ftpflix.core.util.fromRouteToken
 import com.ftpflix.core.util.toRouteToken
+import com.ftpflix.ui.components.BottomNavItem
+import com.ftpflix.ui.components.ClassicBottomNav
+import com.ftpflix.ui.components.IslandNavBar
+import com.ftpflix.ui.components.glassBlurConfig
+import com.ftpflix.ui.components.rememberLiveContentBackdrop
 import com.ftpflix.ui.details.DetailsScreen
 import com.ftpflix.ui.home.HomeScreen
 import com.ftpflix.ui.library.LibraryScreen
@@ -43,6 +53,7 @@ import com.ftpflix.ui.player.PlayerScreen
 import com.ftpflix.ui.search.HistoryScreen
 import com.ftpflix.ui.search.SearchScreen
 import com.ftpflix.ui.search.SeeAllScreen
+import com.ftpflix.ui.settings.AppearanceSettingsScreen
 import com.ftpflix.ui.settings.SettingsScreen
 import com.ftpflix.ui.theme.Motion
 import kotlinx.serialization.json.Json
@@ -95,56 +106,30 @@ private fun topLevelIndex(destination: androidx.navigation.NavDestination?): Int
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
-fun AppNavHost(navController: NavHostController = rememberNavController()) {
+fun AppNavHost(
+    navController: NavHostController = rememberNavController(),
+    appearance: AppearanceConfig = AppearanceConfig(),
+) {
     val backStack by navController.currentBackStackEntryAsState()
     val destination = backStack?.destination
     val topLevel = topLevelDestination(destination)
-
-    // Hide the nav suite on non-top-level destinations with smooth state management.
-    val scaffoldState = rememberNavigationSuiteScaffoldState(
-        initialValue = if (topLevel) NavigationSuiteScaffoldValue.Visible
-        else NavigationSuiteScaffoldValue.Hidden,
-    )
-
-    LaunchedEffect(topLevel) {
-        if (topLevel) scaffoldState.show() else scaffoldState.hide()
+    val selectedIndex = topLevelIndex(destination)
+    // Recorded every frame so the floating navigation island can blur live content.
+    val contentLayer = rememberGraphicsLayer()
+    val navItems = remember {
+        listOf(
+            BottomNavItem(Icons.Rounded.Home, "Home"),
+            BottomNavItem(Icons.Rounded.Search, "Search"),
+            BottomNavItem(Icons.Rounded.VideoLibrary, "Library"),
+            BottomNavItem(Icons.Rounded.Bookmarks, "My List"),
+            BottomNavItem(Icons.Rounded.Settings, "Settings"),
+        )
+    }
+    val topLevelRoutes = remember {
+        listOf(HomeRoute, SearchRoute, LibraryRoute, MyListRoute, SettingsRoute)
     }
 
-    NavigationSuiteScaffold(
-        state = scaffoldState,
-        navigationSuiteItems = {
-            item(
-                selected = destination?.hasRoute<HomeRoute>() == true,
-                onClick = { navController.navigateTopLevel(HomeRoute) },
-                icon = { Icon(Icons.Rounded.Home, null) },
-                label = { Text("Home") },
-            )
-            item(
-                selected = destination?.hasRoute<SearchRoute>() == true,
-                onClick = { navController.navigateTopLevel(SearchRoute) },
-                icon = { Icon(Icons.Rounded.Search, null) },
-                label = { Text("Search") },
-            )
-            item(
-                selected = destination?.hasRoute<LibraryRoute>() == true,
-                onClick = { navController.navigateTopLevel(LibraryRoute) },
-                icon = { Icon(Icons.Rounded.VideoLibrary, null) },
-                label = { Text("Library") },
-            )
-            item(
-                selected = destination?.hasRoute<MyListRoute>() == true,
-                onClick = { navController.navigateTopLevel(MyListRoute) },
-                icon = { Icon(Icons.Rounded.Bookmarks, null) },
-                label = { Text("My List") },
-            )
-            item(
-                selected = destination?.hasRoute<SettingsRoute>() == true,
-                onClick = { navController.navigateTopLevel(SettingsRoute) },
-                icon = { Icon(Icons.Rounded.Settings, null) },
-                label = { Text("Settings") },
-            )
-        },
-    ) {
+    Box(Modifier.fillMaxSize()) {
         // Transitions:
         //  - Tab switches slide by tab index.
         //  - Pushes slide the new page in; the old page parallaxes a quarter width.
@@ -152,7 +137,12 @@ fun AppNavHost(navController: NavHostController = rememberNavController()) {
         //    using one shared LinearEasing duration so the gesture tracks the finger.
         //  - Player opens as a vertical modal rise; back uses the same slide as any page.
         Surface(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .drawWithContent {
+                    contentLayer.record { this@drawWithContent.drawContent() }
+                    drawLayer(contentLayer)
+                },
             color = MaterialTheme.colorScheme.background,
         ) {
             NavHost(
@@ -296,7 +286,11 @@ fun AppNavHost(navController: NavHostController = rememberNavController()) {
                 composable<SettingsRoute> {
                     SettingsScreen(
                         onOpenHistory = { navController.navigateDebounced(HistoryRoute) },
+                        onOpenAppearance = { navController.navigateDebounced(AppearanceRoute) },
                     )
+                }
+                composable<AppearanceRoute> {
+                    AppearanceSettingsScreen(onBack = { navController.popSafely() })
                 }
                 composable<HistoryRoute> {
                     HistoryScreen(
@@ -306,6 +300,38 @@ fun AppNavHost(navController: NavHostController = rememberNavController()) {
                         },
                     )
                 }
+            }
+        }
+        AnimatedVisibility(
+            visible = topLevel,
+            enter = slideInVertically { it / 2 } + fadeIn(),
+            exit = slideOutVertically { it / 2 } + fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            val onSelect: (Int) -> Unit = { index ->
+                topLevelRoutes.getOrNull(index)?.let { navController.navigateTopLevel(it) }
+            }
+            if (appearance.navBarStyle == NavBarStyle.ISLAND) {
+                val navBlurConfig = remember(appearance.blurStrength, appearance.blurQuality) {
+                    glassBlurConfig(appearance.blurStrength, appearance.blurQuality)
+                }
+                val backdrop = rememberLiveContentBackdrop(
+                    layer = contentLayer,
+                    enabled = appearance.blurEnabled && appearance.navBlur,
+                    config = navBlurConfig,
+                )
+                IslandNavBar(
+                    items = navItems,
+                    selectedIndex = selectedIndex.coerceAtLeast(0),
+                    onSelect = onSelect,
+                    backdrop = backdrop,
+                )
+            } else {
+                ClassicBottomNav(
+                    items = navItems,
+                    selectedIndex = selectedIndex.coerceAtLeast(0),
+                    onSelect = onSelect,
+                )
             }
         }
     }

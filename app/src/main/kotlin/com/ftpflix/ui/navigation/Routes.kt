@@ -21,6 +21,9 @@ object SettingsRoute
 object HistoryRoute
 
 @Serializable
+object AppearanceRoute
+
+@Serializable
 data class DetailsRoute(val key: String = "")
 
 @Serializable
