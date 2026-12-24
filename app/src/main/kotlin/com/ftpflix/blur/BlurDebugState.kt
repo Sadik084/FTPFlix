@@ -9,5 +9,6 @@ internal object BlurDebugState {
     @Volatile var srcH = 0
     @Volatile var eglOk = false
     @Volatile var swaps = 0
+    @Volatile var fps = 0
     @Volatile var testSolid = true
 }

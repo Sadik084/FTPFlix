@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -18,10 +19,13 @@ enum class BlurQuality { AUTO, LOW, MEDIUM, HIGH }
 
 enum class NavBarStyle { ISLAND, CLASSIC }
 
+private const val DEFAULT_BLUR_STRENGTH = 0.35f
+private const val STRENGTH_VERSION = 2
+
 data class AppearanceConfig(
     val blurEnabled: Boolean = true,
     /** 0.2 = clearer glass, 0.95 = stronger blur. */
-    val blurStrength: Float = 0.55f,
+    val blurStrength: Float = DEFAULT_BLUR_STRENGTH,
     val blurQuality: BlurQuality = BlurQuality.AUTO,
     val navBarStyle: NavBarStyle = NavBarStyle.ISLAND,
     val navBlur: Boolean = true,
@@ -34,15 +38,23 @@ class AppearanceSettings @Inject constructor(
 ) {
     private val KEY_BLUR_ENABLED = booleanPreferencesKey("blur_enabled")
     private val KEY_BLUR_STRENGTH = floatPreferencesKey("blur_strength")
+    private val KEY_STRENGTH_VERSION = intPreferencesKey("blur_strength_version")
     private val KEY_BLUR_QUALITY = stringPreferencesKey("blur_quality")
     private val KEY_NAV_STYLE = stringPreferencesKey("nav_bar_style")
     private val KEY_NAV_BLUR = booleanPreferencesKey("nav_blur")
     private val KEY_DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
 
     val config: Flow<AppearanceConfig> = context.appearanceDataStore.data.map { prefs ->
+        // Version 1 stored the old stronger default; reset it to the clearer default once.
+        val strengthVersion = prefs[KEY_STRENGTH_VERSION] ?: 1
+        val storedStrength = if (strengthVersion >= STRENGTH_VERSION) {
+            prefs[KEY_BLUR_STRENGTH] ?: DEFAULT_BLUR_STRENGTH
+        } else {
+            DEFAULT_BLUR_STRENGTH
+        }
         AppearanceConfig(
             blurEnabled = prefs[KEY_BLUR_ENABLED] ?: true,
-            blurStrength = (prefs[KEY_BLUR_STRENGTH] ?: 0.55f).coerceIn(0.2f, 0.95f),
+            blurStrength = storedStrength.coerceIn(0.2f, 0.95f),
             blurQuality = prefs[KEY_BLUR_QUALITY]
                 ?.let { name -> runCatching { BlurQuality.valueOf(name) }.getOrNull() }
                 ?: BlurQuality.AUTO,
@@ -59,7 +71,10 @@ class AppearanceSettings @Inject constructor(
     }
 
     suspend fun setBlurStrength(strength: Float) {
-        context.appearanceDataStore.edit { it[KEY_BLUR_STRENGTH] = strength.coerceIn(0.2f, 0.95f) }
+        context.appearanceDataStore.edit {
+            it[KEY_BLUR_STRENGTH] = strength.coerceIn(0.2f, 0.95f)
+            it[KEY_STRENGTH_VERSION] = STRENGTH_VERSION
+        }
     }
 
     suspend fun setBlurQuality(quality: BlurQuality) {

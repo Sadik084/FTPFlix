@@ -1,9 +1,6 @@
 package com.ftpflix.ui.components
 
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Paint
-import android.graphics.Rect
 import android.os.Build
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -34,7 +31,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,10 +48,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import com.ftpflix.blur.BlurEngineConfig
 import com.ftpflix.core.config.BlurQuality
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
 
 data class BottomNavItem(val icon: ImageVector, val label: String)
@@ -68,7 +64,7 @@ fun glassBlurConfig(strength: Float, quality: BlurQuality, tintColor: Int = 0x12
     )
 
 /**
- * Blurs the current top-level content layer in near real time, for the
+ * Blurs the current top-level content layer on every display frame, for the
  * floating navigation island. Falls back to tint-only before API 29.
  */
 @Composable
@@ -76,46 +72,38 @@ fun rememberLiveContentBackdrop(
     layer: GraphicsLayer,
     enabled: Boolean,
     config: BlurEngineConfig,
-): BlurBackdrop? {
-    var frame by remember { mutableStateOf<BlurSourceFrame?>(null) }
-    LaunchedEffect(enabled, layer) {
-        if (!enabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            frame = null
-            return@LaunchedEffect
-        }
+    fullWidth: Int,
+    fullHeight: Int,
+): BlurBackdropState {
+    val controller = rememberBlurBackdropController(config = config, enabled = enabled)
+    val latestWidth by rememberUpdatedState(fullWidth)
+    val latestHeight by rememberUpdatedState(fullHeight)
+    LaunchedEffect(enabled, layer, controller) {
+        if (!enabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@LaunchedEffect
         while (isActive) {
-            val image = runCatching { layer.toImageBitmap() }.getOrNull()
-            if (image != null && image.width > 0 && image.height > 0) {
-                val source = image.asAndroidBitmap()
-                // Layer readback is a hardware bitmap; convert to software before scaling.
-                val software = runCatching {
-                    source.copy(Bitmap.Config.ARGB_8888, false)
-                }.getOrNull()
-                if (software != null) {
-                    val scale = min(1f, 180f / max(software.width, software.height))
-                    val w = max(1, (software.width * scale).toInt())
-                    val h = max(1, (software.height * scale).toInt())
-                    val small = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                    Canvas(small).drawBitmap(
-                        software,
-                        null,
-                        Rect(0, 0, w, h),
-                        Paint(Paint.FILTER_BITMAP_FLAG),
-                    )
-                    software.recycle()
-                    frame = BlurSourceFrame(
-                        bitmap = small,
-                        left = 0f,
-                        top = 0f,
-                        width = image.width.toFloat(),
-                        height = image.height.toFloat(),
-                    )
-                }
-            }
-            delay(180)
+            withFrameNanos { }
+            val image = runCatching { layer.toImageBitmap() }.getOrNull() ?: continue
+            if (image.width <= 0 || image.height <= 0) continue
+            val source = image.asAndroidBitmap()
+            // Layer readback is a hardware bitmap; copy to software for GL upload.
+            val software = runCatching {
+                source.copy(Bitmap.Config.ARGB_8888, false)
+            }.getOrNull() ?: continue
+            val width = latestWidth
+            val height = latestHeight
+            if (width <= 0 || height <= 0) continue
+            controller.submit(
+                BlurSourceFrame(
+                    bitmap = software,
+                    left = 0f,
+                    top = 0f,
+                    width = width.toFloat(),
+                    height = height.toFloat(),
+                )
+            )
         }
     }
-    return rememberBlurredBackdrop(frame = frame, config = config, enabled = enabled)
+    return controller.state
 }
 
 /** Floating capsule navigation bar with a moving liquid-glass highlight and long-press drag. */
@@ -124,7 +112,8 @@ fun IslandNavBar(
     items: List<BottomNavItem>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
-    backdrop: BlurBackdrop?,
+    backdrop: BlurBackdropState?,
+    layerBackdrop: LayerBlurBackdrop? = null,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -158,8 +147,9 @@ fun IslandNavBar(
     ) {
         GlassBox(
             backdrop = backdrop,
+            layerBackdrop = layerBackdrop,
             shape = RoundedCornerShape(50),
-            tint = Color.Black.copy(alpha = 0.32f),
+            tint = Color.Black.copy(alpha = 0.24f),
             modifier = Modifier
                 .height(60.dp)
                 .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(50)),

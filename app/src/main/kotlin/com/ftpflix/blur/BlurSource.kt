@@ -2,6 +2,8 @@ package com.ftpflix.blur
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLUtils
@@ -186,6 +188,135 @@ class VideoSource(
         glThread = null
         if (tex != 0) GLES20.glDeleteTextures(1, intArrayOf(tex), 0)
         tex = 0
+    }
+}
+
+/** Small downscaled frame handed to the blur stream; call [release] when consumed. */
+class CapturedFrame(val bitmap: Bitmap, private val onRelease: () -> Unit) {
+    private var released = false
+
+    fun release() {
+        if (!released) {
+            released = true
+            onRelease()
+        }
+    }
+}
+
+/**
+ * Vsync-friendly frame source for the player. Reuses the PixelCopy target and a small
+ * pool of downscaled bitmaps so a 60 fps stream does not allocate per frame.
+ * Call again only after the previous [onResult] fires.
+ */
+class SurfaceBlurCapturer(private val maxEdge: Int = 480) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val worker = android.os.HandlerThread("BlurCapture").apply { start() }
+    private val workerHandler = Handler(worker.looper)
+    private val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+    private val outPool = ArrayDeque<Bitmap>()
+    private val destPool = ArrayDeque<Bitmap>()
+    private var destTotal = 0
+
+    fun capture(view: View, onResult: (CapturedFrame?) -> Unit) {
+        when (view) {
+            is SurfaceView -> {
+                val surface = view.holder.surface
+                val w = view.width
+                val h = view.height
+                if (w <= 0 || h <= 0 || surface == null || !surface.isValid) {
+                    onResult(null)
+                    return
+                }
+                val dest = acquireDest(w, h) ?: run {
+                    onResult(null)
+                    return
+                }
+                try {
+                    PixelCopy.request(surface, dest, { result ->
+                        val scaled = if (result == PixelCopy.SUCCESS) scaleInto(dest, w, h) else null
+                        releaseDest(dest)
+                        onResult(scaled)
+                    }, mainHandler)
+                } catch (_: Throwable) {
+                    releaseDest(dest)
+                    onResult(null)
+                }
+            }
+            is TextureView -> {
+                val w = view.width
+                val h = view.height
+                if (w <= 0 || h <= 0) {
+                    onResult(null)
+                    return
+                }
+                val scale = min(1f, maxEdge.toFloat() / max(w, h))
+                val ow = max(1, (w * scale).toInt())
+                val oh = max(1, (h * scale).toInt())
+                workerHandler.post {
+                    val frame = runCatching { view.getBitmap(ow, oh) }.getOrNull()
+                    mainHandler.post {
+                        if (frame == null) {
+                            onResult(null)
+                            return@post
+                        }
+                        onResult(CapturedFrame(frame) { })
+                    }
+                }
+            }
+            else -> onResult(null)
+        }
+    }
+
+    private fun acquireDest(w: Int, h: Int): Bitmap? {
+        val it = destPool.iterator()
+        while (it.hasNext()) {
+            val candidate = it.next()
+            if (candidate.width == w && candidate.height == h) {
+                it.remove()
+                return candidate
+            }
+        }
+        if (destTotal >= MAX_IN_FLIGHT) return null
+        val created = runCatching { Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888) }.getOrNull()
+            ?: return null
+        destTotal++
+        return created
+    }
+
+    private fun releaseDest(bitmap: Bitmap) {
+        destPool.addLast(bitmap)
+    }
+
+    private fun scaleInto(source: Bitmap, w: Int, h: Int): CapturedFrame? {
+        val scale = min(1f, maxEdge.toFloat() / max(w, h))
+        val ow = max(1, (w * scale).toInt())
+        val oh = max(1, (h * scale).toInt())
+        var out: Bitmap? = null
+        while (outPool.isNotEmpty()) {
+            val candidate = outPool.removeFirst()
+            if (candidate.width == ow && candidate.height == oh) {
+                out = candidate
+                break
+            }
+        }
+        if (out == null) {
+            out = runCatching { Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888) }.getOrNull()
+                ?: return null
+        }
+        val canvas = Canvas(out)
+        canvas.drawBitmap(source, null, Rect(0, 0, ow, oh), paint)
+        return CapturedFrame(out) { outPool.addLast(out) }
+    }
+
+    fun release() {
+        destPool.clear()
+        outPool.clear()
+        destTotal = 0
+        worker.quitSafely()
+    }
+
+    companion object {
+        const val MAX_IN_FLIGHT = 2
     }
 }
 

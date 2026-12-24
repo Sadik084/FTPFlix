@@ -13,8 +13,8 @@ import android.view.WindowManager
 import com.ftpflix.BuildConfig
 import com.ftpflix.blur.BlurDebugState
 import com.ftpflix.blur.BlurEngineConfig
-import com.ftpflix.blur.BlurSnapshots
 import com.ftpflix.blur.KawaseBlurView
+import com.ftpflix.blur.SurfaceBlurCapturer
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.core.Transition
@@ -94,6 +94,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -132,19 +133,21 @@ import androidx.media3.common.text.Cue
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.compose.PlayerSurface
+import androidx.media3.ui.compose.SURFACE_TYPE_TEXTURE_VIEW
 import com.ftpflix.core.config.FitMode
 import com.ftpflix.core.util.formatBytes
-import com.ftpflix.ui.components.BlurBackdrop
+import com.ftpflix.ui.components.BlurBackdropState
 import com.ftpflix.ui.components.BlurSourceFrame
 import com.ftpflix.ui.components.ErrorState
 import com.ftpflix.ui.components.GlassBox
 import com.ftpflix.ui.components.RefreshRate
 import com.ftpflix.ui.components.UpcomingTag
 import com.ftpflix.ui.components.formatAirDate
-import com.ftpflix.ui.components.rememberBlurredBackdrop
+import com.ftpflix.ui.components.rememberBlurBackdropController
 import com.ftpflix.ui.components.toEngineQuality
 import com.ftpflix.ui.theme.Spacing
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -166,6 +169,9 @@ private data class GestureHud(
 private data class SeekPulse(val forward: Boolean, val id: Long)
 
 private val SPEED_OPTIONS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
+
+/** Source frames are grabbed at up to ~30 fps; the blur engine renders them at display refresh. */
+private const val BLUR_CAPTURE_INTERVAL_NS = 40_000_000L
 
 /** Prototype glass tokens: translucent white fills with a hairline border. */
 private val GlassFill = Color.White.copy(alpha = 0.18f)
@@ -231,39 +237,14 @@ fun PlayerScreen(
             tintColor = 0x12FFFFFF,
         )
     }
-    var backdropFrame by remember { mutableStateOf<BlurSourceFrame?>(null) }
-    val blurredBackdrop = rememberBlurredBackdrop(backdropFrame, blurConfig, appearance.blurEnabled)
-    var capturingBackdrop by remember { mutableStateOf(false) }
+    val blurController = rememberBlurBackdropController(blurConfig, appearance.blurEnabled)
+    val blurBackdropState = blurController.state
+    val frameCapturer = remember { SurfaceBlurCapturer(320) }
+    DisposableEffect(Unit) { onDispose { frameCapturer.release() } }
     var firstFrame by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val activity = context as? Activity
     val view = LocalView.current
-    fun captureBackdrop() {
-        if (!firstFrame || capturingBackdrop) return
-        val target = findVideoSurface(view.rootView)
-        if (target == null) {
-            android.util.Log.w("KawaseBlur", "no video surface found")
-            return
-        }
-        if (target.width <= 0 || target.height <= 0) return
-        // Record where the video sits relative to the Compose root, so each glass element
-        // can sample the correct slice of the blurred frame.
-        val rootLoc = IntArray(2)
-        val targetLoc = IntArray(2)
-        view.getLocationOnScreen(rootLoc)
-        target.getLocationOnScreen(targetLoc)
-        val left = (targetLoc[0] - rootLoc[0]).toFloat()
-        val top = (targetLoc[1] - rootLoc[1]).toFloat()
-        val width = target.width.toFloat()
-        val height = target.height.toFloat()
-        capturingBackdrop = true
-        BlurSnapshots.captureHardwareAsync(target, 480) { bmp ->
-            capturingBackdrop = false
-            if (bmp != null) {
-                backdropFrame = BlurSourceFrame(bmp, left, top, width, height)
-            }
-        }
-    }
     DisposableEffect(vm.player) {
         val listener = object : Player.Listener {
             override fun onRenderedFirstFrame() {
@@ -347,18 +328,78 @@ fun PlayerScreen(
         }
     }
 
+    val blurActive = firstFrame && appearance.blurEnabled &&
+        (controlsVisible || showNextUp || openPanel != null)
     // Paused player is a static screen; keep the screen on only while playing.
-    LaunchedEffect(ui.isPlaying) {
+    // While glass blur is visible, keep the display at its highest refresh rate.
+    LaunchedEffect(ui.isPlaying, blurActive) {
         view.keepScreenOn = ui.isPlaying
-        if (ui.isPlaying) RefreshRate.normal(view) else RefreshRate.low(view)
+        if (ui.isPlaying || blurActive) RefreshRate.high(view) else RefreshRate.low(view)
     }
-    LaunchedEffect(firstFrame, controlsVisible, showNextUp) {
-        if (firstFrame && (controlsVisible || showNextUp)) {
-            captureBackdrop()
-            while (controlsVisible || showNextUp) {
-                delay(280.milliseconds)
-                captureBackdrop()
+    // Blur output advances every display frame: capture runs as fast as the video surface allows,
+    // and the engine renders the latest frame (or repeats it) at the current refresh rate.
+    LaunchedEffect(firstFrame, controlsVisible, showNextUp, openPanel, appearance.blurEnabled, blurController) {
+        if (!firstFrame || !appearance.blurEnabled) return@LaunchedEffect
+        if (!(controlsVisible || showNextUp || openPanel != null)) return@LaunchedEffect
+        var active = true
+        var captureBusy = false
+        var latestFrame: BlurSourceFrame? = null
+        var repeatable = false
+        var pendingNew = false
+        var lastCaptureNs = 0L
+        try {
+            while (isActive) {
+                withFrameNanos { }
+                val nowNs = System.nanoTime()
+                if (!captureBusy && nowNs - lastCaptureNs >= BLUR_CAPTURE_INTERVAL_NS) {
+                    lastCaptureNs = nowNs
+                    val target = findVideoSurface(view.rootView)
+                    if (target != null && target.width > 0 && target.height > 0) {
+                        // Record where the video sits relative to the Compose root, so each glass element
+                        // can sample the correct slice of the blurred frame.
+                        val rootLoc = IntArray(2)
+                        val targetLoc = IntArray(2)
+                        view.getLocationOnScreen(rootLoc)
+                        target.getLocationOnScreen(targetLoc)
+                        val left = (targetLoc[0] - rootLoc[0]).toFloat()
+                        val top = (targetLoc[1] - rootLoc[1]).toFloat()
+                        val width = target.width.toFloat()
+                        val height = target.height.toFloat()
+                        val isTexture = target is TextureView
+                        captureBusy = true
+                        frameCapturer.capture(target) { frame ->
+                            captureBusy = false
+                            if (active && frame != null) {
+                                latestFrame = BlurSourceFrame(
+                                    bitmap = frame.bitmap,
+                                    left = left,
+                                    top = top,
+                                    width = width,
+                                    height = height,
+                                    onConsumed = if (isTexture) null else frame::release,
+                                )
+                                repeatable = isTexture
+                                pendingNew = true
+                            } else {
+                                frame?.release()
+                            }
+                        }
+                    }
+                }
+                val frame = latestFrame
+                if (frame != null) {
+                    if (repeatable) {
+                        // Latest-wins queue keeps the engine fed even if a main-thread callback slips a frame.
+                        blurController.submit(frame)
+                    } else if (pendingNew && !blurController.isBusy) {
+                        pendingNew = false
+                        blurController.submit(frame)
+                    }
+                }
             }
+        } finally {
+            active = false
+            latestFrame?.onConsumed?.invoke()
         }
     }
     val locked by rememberUpdatedState(ui.locked)
@@ -378,7 +419,6 @@ fun PlayerScreen(
                 // Tap toggles controls; press alone must not (it precedes drags and double-taps).
                 detectTapGestures(
                     onTap = {
-                        if (!controlsVisible) captureBackdrop()
                         controlsVisible = !controlsVisible
                     },
                     onDoubleTap = { offset ->
@@ -421,7 +461,8 @@ fun PlayerScreen(
             ) {
                 PlayerSurface(
                     player = vm.player,
-                    modifier = surfaceModifier
+                    modifier = surfaceModifier,
+                    surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
                 )
             }
         }
@@ -441,7 +482,7 @@ fun PlayerScreen(
 
         if (BuildConfig.DEBUG) {
             Text(
-                text = "blur ff=$firstFrame bmp=${backdropFrame != null} img=${blurredBackdrop != null} " +
+                text = "blur ff=$firstFrame fps=${BlurDebugState.fps} " +
                     "lvl=${BlurDebugState.levels} egl=${BlurDebugState.eglOk} " +
                     "sw=${BlurDebugState.swaps} src=${BlurDebugState.srcW}x${BlurDebugState.srcH}",
                 color = Color.Yellow,
@@ -460,7 +501,7 @@ fun PlayerScreen(
         )
         SubtitleOverlay(
             player = vm.player,
-            backdrop = blurredBackdrop,
+            backdrop = blurBackdropState,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 // Sit above the control bar so cues stay readable.
@@ -501,7 +542,7 @@ fun PlayerScreen(
             modifier = Modifier.align(Alignment.CenterStart)
         ) {
             PercentChip(
-                backdrop = blurredBackdrop,
+                backdrop = blurBackdropState,
                 percent = (brightnessValue * 100).roundToInt(),
                 modifier = Modifier.padding(start = 44.dp)
             )
@@ -513,7 +554,7 @@ fun PlayerScreen(
             modifier = Modifier.align(Alignment.CenterEnd)
         ) {
             PercentChip(
-                backdrop = blurredBackdrop,
+                backdrop = blurBackdropState,
                 percent = (volumeValue * 100).roundToInt(),
                 modifier = Modifier.padding(end = 44.dp)
             )
@@ -530,7 +571,7 @@ fun PlayerScreen(
             androidx.compose.runtime.key(pulse.id) {
                 SeekPulseOverlay(
                     forward = pulse.forward,
-                    backdrop = blurredBackdrop,
+                    backdrop = blurBackdropState,
                     onDone = { if (seekPulse?.id == pulse.id) seekPulse = null },
                     modifier = Modifier.align(
                         if (pulse.forward) Alignment.CenterEnd else Alignment.CenterStart
@@ -552,7 +593,7 @@ fun PlayerScreen(
 
         ui.notice?.let { notice ->
             GlassBox(
-                backdrop = blurredBackdrop,
+                backdrop = blurBackdropState,
                 shape = RoundedCornerShape(50),
                 tint = Color.Black.copy(alpha = 0.45f),
                 modifier = Modifier
@@ -599,7 +640,7 @@ fun PlayerScreen(
                     GlassCircleButton(
                         Icons.AutoMirrored.Rounded.ArrowBack,
                         "Back",
-                        backdrop = blurredBackdrop,
+                        backdrop = blurBackdropState,
                         onClick = onBack
                     )
                     Spacer(Modifier.width(Spacing.md))
@@ -626,7 +667,7 @@ fun PlayerScreen(
                     GlassCircleButton(
                         Icons.Rounded.Lock,
                         "Lock",
-                        backdrop = blurredBackdrop,
+                        backdrop = blurBackdropState,
                         size = 42.dp
                     ) {
                         vm.toggleLock()
@@ -644,7 +685,7 @@ fun PlayerScreen(
                 ) {
                     GlassCircleButton(
                         Icons.Rounded.Replay10, "Back 10s",
-                        backdrop = blurredBackdrop,
+                        backdrop = blurBackdropState,
                         size = 56.dp, iconSize = 26.dp
                     ) { vm.seekBy(-10_000) }
                     Spacer(Modifier.width(Spacing.xl))
@@ -652,19 +693,18 @@ fun PlayerScreen(
                         GlassCircleButton(
                             if (ui.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             if (ui.isPlaying) "Pause" else "Play",
-                            backdrop = blurredBackdrop,
+                            backdrop = blurBackdropState,
                             size = 72.dp,
                             iconSize = 34.dp,
                             emphasized = true
                         ) {
-                            if (ui.isPlaying) captureBackdrop()
                             vm.togglePlayPause()
                         }
                     }
                     Spacer(Modifier.width(Spacing.xl))
                     GlassCircleButton(
                         Icons.Rounded.Forward10, "Forward 10s",
-                        backdrop = blurredBackdrop,
+                        backdrop = blurBackdropState,
                         size = 56.dp, iconSize = 26.dp
                     ) { vm.seekBy(10_000) }
                 }
@@ -717,19 +757,19 @@ fun PlayerScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            GlassPill(Icons.Rounded.GraphicEq, "Audio", backdrop = blurredBackdrop) { openPanel = Panel.Audio }
-                            GlassPill(Icons.Rounded.Subtitles, "Subs", backdrop = blurredBackdrop) { openPanel = Panel.Subs }
+                            GlassPill(Icons.Rounded.GraphicEq, "Audio", backdrop = blurBackdropState) { openPanel = Panel.Audio }
+                            GlassPill(Icons.Rounded.Subtitles, "Subs", backdrop = blurBackdropState) { openPanel = Panel.Subs }
                             if (vm.hasEpisodes) {
                                 GlassPill(
                                     Icons.AutoMirrored.Rounded.PlaylistPlay, "Episodes",
-                                    backdrop = blurredBackdrop
+                                    backdrop = blurBackdropState
                                 ) { openPanel = Panel.Episodes }
                             }
                             // Side panels instead of DropdownMenus: dropdowns inside the scrolling pill row clipped and mispositioned.
-                            GlassPill(Icons.Rounded.Info, "Info", backdrop = blurredBackdrop) { openPanel = Panel.Info }
-                            GlassPill(Icons.Rounded.Speed, "${ui.speed}x", backdrop = blurredBackdrop) { openPanel = Panel.Speed }
-                            GlassPill(Icons.Rounded.AspectRatio, ui.fitMode.name, backdrop = blurredBackdrop) { openPanel = Panel.Fit }
-                            GlassPill(Icons.Rounded.Lock, "Lock", backdrop = blurredBackdrop) { vm.toggleLock() }
+                            GlassPill(Icons.Rounded.Info, "Info", backdrop = blurBackdropState) { openPanel = Panel.Info }
+                            GlassPill(Icons.Rounded.Speed, "${ui.speed}x", backdrop = blurBackdropState) { openPanel = Panel.Speed }
+                            GlassPill(Icons.Rounded.AspectRatio, ui.fitMode.name, backdrop = blurBackdropState) { openPanel = Panel.Fit }
+                            GlassPill(Icons.Rounded.Lock, "Lock", backdrop = blurBackdropState) { vm.toggleLock() }
                         }
                     }
                 }
@@ -748,7 +788,7 @@ fun PlayerScreen(
                     }
             ) {
                 GlassBox(
-                    backdrop = blurredBackdrop,
+                    backdrop = blurBackdropState,
                     shape = RoundedCornerShape(50),
                     tint = GlassFillActive,
                     modifier = Modifier
@@ -791,7 +831,7 @@ fun PlayerScreen(
                     Panel.Speed -> "Playback speed"
                     Panel.Fit -> "Fit to screen"
                 },
-                backdrop = blurredBackdrop,
+                backdrop = blurBackdropState,
                 onDismiss = { openPanel = null }
             ) {
                 when (activePanel) {
@@ -837,7 +877,7 @@ fun PlayerScreen(
         ) {
             NextUpPill(
                 label = vm.nextEpisodeLabel(),
-                backdrop = blurredBackdrop,
+                backdrop = blurBackdropState,
                 onPlay = { vm.playNextEpisode() },
                 onDismiss = { vm.dismissNextUp() }
             )
@@ -849,7 +889,7 @@ fun PlayerScreen(
 private fun GlassCircleButton(
     icon: ImageVector,
     contentDescription: String,
-    backdrop: BlurBackdrop?,
+    backdrop: BlurBackdropState?,
     size: Dp = 48.dp,
     iconSize: Dp = 22.dp,
     emphasized: Boolean = false,
@@ -874,7 +914,7 @@ private fun GlassCircleButton(
 private fun GlassPill(
     icon: ImageVector,
     label: String,
-    backdrop: BlurBackdrop?,
+    backdrop: BlurBackdropState?,
     onClick: () -> Unit
 ) {
     GlassBox(
@@ -951,7 +991,7 @@ private fun VerticalGestureSlider(
 }
 
 @Composable
-private fun PercentChip(backdrop: BlurBackdrop?, percent: Int, modifier: Modifier = Modifier) {
+private fun PercentChip(backdrop: BlurBackdropState?, percent: Int, modifier: Modifier = Modifier) {
     GlassBox(
         backdrop = backdrop,
         shape = RoundedCornerShape(50),
@@ -1063,7 +1103,7 @@ private fun SlimSeekbar(
 @Composable
 private fun SeekPulseOverlay(
     forward: Boolean,
-    backdrop: BlurBackdrop?,
+    backdrop: BlurBackdropState?,
     onDone: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1109,7 +1149,7 @@ private fun SeekPulseOverlay(
 /** Draws decoded [Cue]s itself: Media3's [PlayerSurface] renders video only, so without this a selected subtitle track would never appear on screen. */
 @UnstableApi
 @Composable
-private fun SubtitleOverlay(player: Player, backdrop: BlurBackdrop?, modifier: Modifier = Modifier) {
+private fun SubtitleOverlay(player: Player, backdrop: BlurBackdropState?, modifier: Modifier = Modifier) {
     var cues by remember { mutableStateOf<List<Cue>>(emptyList()) }
     DisposableEffect(player) {
         val listener = object : Player.Listener {
@@ -1303,7 +1343,7 @@ private fun SeasonChip(label: String, selected: Boolean, onClick: () -> Unit) {
 
 /** Netflix-style "Up next" pill shown near the end of an episode. */
 @Composable
-private fun NextUpPill(label: String?, backdrop: BlurBackdrop?, onPlay: () -> Unit, onDismiss: () -> Unit) {
+private fun NextUpPill(label: String?, backdrop: BlurBackdropState?, onPlay: () -> Unit, onDismiss: () -> Unit) {
     GlassBox(
         backdrop = backdrop,
         shape = RoundedCornerShape(20.dp),
@@ -1598,7 +1638,7 @@ private fun InfoRow(label: String, value: String) {
 private fun BoxScope.PlayerSidePanel(
     visible: Boolean,
     title: String,
-    backdrop: BlurBackdrop?,
+    backdrop: BlurBackdropState?,
     onDismiss: () -> Unit,
     content: @Composable ColumnScope.() -> Unit
 ) {

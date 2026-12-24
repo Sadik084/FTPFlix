@@ -65,7 +65,10 @@ class KawaseBlurView @JvmOverloads constructor(
         host.requestRender()
     }
 
-    fun setSource(bitmap: Bitmap) = setSource(BitmapSource(bitmap))
+    fun setSource(bitmap: Bitmap) {
+        runOnGl { renderer.setBitmapSource(bitmap) }
+        host.requestRender()
+    }
 
     fun setStrength(strength: Float) {
         runOnGl { renderer.setStrength(strength) }
@@ -86,5 +89,10 @@ class KawaseBlurView @JvmOverloads constructor(
 
     fun snapshot(onResult: (Bitmap?) -> Unit) {
         host.snapshot(onResult)
+    }
+
+    /** Uploads [source] and takes one blurred snapshot in a single GL-thread turn. */
+    fun snapshot(source: Bitmap, onResult: (Bitmap?) -> Unit) {
+        host.snapshot(source, onResult)
     }
 }

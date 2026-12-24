@@ -93,6 +93,18 @@ internal class EglHost(
         }
     }
 
+    /** Uploads [source] and renders one blur snapshot in a single GL-thread turn. */
+    fun snapshot(source: Bitmap, onResult: (Bitmap?) -> Unit) {
+        post {
+            renderer.setBitmapSource(source)
+            if (!ensurePbuffer()) {
+                onResult(null)
+                return@post
+            }
+            onResult(renderer.captureFrame())
+        }
+    }
+
     private fun draw() {
         val window = provider.nativeWindow
         val w = provider.width

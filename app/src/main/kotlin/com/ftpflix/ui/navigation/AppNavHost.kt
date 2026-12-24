@@ -1,5 +1,6 @@
 package com.ftpflix.ui.navigation
 
+import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
@@ -19,13 +20,27 @@ import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -43,6 +58,8 @@ import com.ftpflix.core.util.toRouteToken
 import com.ftpflix.ui.components.BottomNavItem
 import com.ftpflix.ui.components.ClassicBottomNav
 import com.ftpflix.ui.components.IslandNavBar
+import com.ftpflix.ui.components.LayerBlurBackdrop
+import com.ftpflix.ui.components.RefreshRate
 import com.ftpflix.ui.components.glassBlurConfig
 import com.ftpflix.ui.components.rememberLiveContentBackdrop
 import com.ftpflix.ui.details.DetailsScreen
@@ -56,7 +73,12 @@ import com.ftpflix.ui.search.SeeAllScreen
 import com.ftpflix.ui.settings.AppearanceSettingsScreen
 import com.ftpflix.ui.settings.SettingsScreen
 import com.ftpflix.ui.theme.Motion
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.Json
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.time.Duration.Companion.milliseconds
 
 // Only navigate when the current screen is idle, so taps during a transition are dropped.
 private fun NavHostController.canNavigate() =
@@ -114,8 +136,14 @@ fun AppNavHost(
     val destination = backStack?.destination
     val topLevel = topLevelDestination(destination)
     val selectedIndex = topLevelIndex(destination)
+    val islandBlurActive = topLevel && appearance.navBarStyle == NavBarStyle.ISLAND &&
+        appearance.blurEnabled && appearance.navBlur
     // Recorded every frame so the floating navigation island can blur live content.
     val contentLayer = rememberGraphicsLayer()
+    val nativeIslandBlur = islandBlurActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    val islandLayerBackdrop = remember(contentLayer) { LayerBlurBackdrop(contentLayer) }
+    var rootSize by remember { mutableStateOf(IntSize.Zero) }
+    val rootView = LocalView.current
     val navItems = remember {
         listOf(
             BottomNavItem(Icons.Rounded.Home, "Home"),
@@ -129,7 +157,51 @@ fun AppNavHost(
         listOf(HomeRoute, SearchRoute, LibraryRoute, MyListRoute, SettingsRoute)
     }
 
-    Box(Modifier.fillMaxSize()) {
+    islandLayerBackdrop.width = rootSize.width.toFloat()
+    islandLayerBackdrop.height = rootSize.height.toFloat()
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val density = LocalDensity.current
+        SideEffect {
+            islandLayerBackdrop.effect = if (nativeIslandBlur) {
+                val radiusPx = with(density) { (4.dp + 16.dp * appearance.blurStrength).toPx() }
+                BlurEffect(radiusPx, radiusPx, TileMode.Clamp)
+            } else {
+                null
+            }
+        }
+    }
+
+    LaunchedEffect(nativeIslandBlur, islandLayerBackdrop) {
+        if (!nativeIslandBlur) return@LaunchedEffect
+        // Redraw the island's glass layer every display frame while the blur is active.
+        while (isActive) {
+            withFrameNanos { }
+            islandLayerBackdrop.frame++
+        }
+    }
+
+    LaunchedEffect(islandBlurActive) {
+        if (!islandBlurActive) {
+            RefreshRate.normal(rootView)
+            return@LaunchedEffect
+        }
+        // Keep the display at its highest refresh rate while the island animates.
+        try {
+            while (isActive) {
+                RefreshRate.high(rootView)
+                delay(250.milliseconds)
+            }
+        } finally {
+            RefreshRate.normal(rootView)
+        }
+    }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { rootSize = it.size }
+    ) {
         // Transitions:
         //  - Tab switches slide by tab index.
         //  - Pushes slide the new page in; the old page parallaxes a quarter width.
@@ -315,16 +387,23 @@ fun AppNavHost(
                 val navBlurConfig = remember(appearance.blurStrength, appearance.blurQuality) {
                     glassBlurConfig(appearance.blurStrength, appearance.blurQuality)
                 }
-                val backdrop = rememberLiveContentBackdrop(
-                    layer = contentLayer,
-                    enabled = appearance.blurEnabled && appearance.navBlur,
-                    config = navBlurConfig,
-                )
+                val engineBackdrop = if (islandBlurActive && !nativeIslandBlur) {
+                    rememberLiveContentBackdrop(
+                        layer = contentLayer,
+                        enabled = true,
+                        config = navBlurConfig,
+                        fullWidth = rootSize.width,
+                        fullHeight = rootSize.height,
+                    )
+                } else {
+                    null
+                }
                 IslandNavBar(
                     items = navItems,
                     selectedIndex = selectedIndex.coerceAtLeast(0),
                     onSelect = onSelect,
-                    backdrop = backdrop,
+                    backdrop = engineBackdrop,
+                    layerBackdrop = if (nativeIslandBlur) islandLayerBackdrop else null,
                 )
             } else {
                 ClassicBottomNav(

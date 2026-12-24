@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.os.SystemClock
+import com.ftpflix.BuildConfig
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -41,6 +43,18 @@ class KawaseBlurRenderer(
     private var levelH = IntArray(0)
     private var compositeFbo = 0
     private var compositeTex = 0
+
+    // Reused snapshot buffers: three output bitmaps form a ring so Compose can keep
+    // drawing the previous frame while the GL thread fills the next one.
+    private val outputBitmaps = arrayOfNulls<Bitmap>(3)
+    private var outputW = 0
+    private var outputH = 0
+    private var outputCursor = 0
+    private var readBuffer: ByteBuffer? = null
+    private var readBufferBytes = 0
+    private var fpsFrames = 0
+    private var fpsWindowStart = 0L
+    private var frameMsSum = 0f
 
     private val identity = floatArrayOf(
         1f, 0f, 0f, 0f,
@@ -82,7 +96,6 @@ class KawaseBlurRenderer(
     fun drawFrame() {
         if (!glReady) return
         source?.update()
-        android.util.Log.d("KawaseBlur", "drawFrame levels=$levels work=${workW}x${workH} src=${source?.width}x${source?.height}")
         BlurDebugState.levels = levels
         BlurDebugState.workW = workW
         BlurDebugState.workH = workH
@@ -90,7 +103,6 @@ class KawaseBlurRenderer(
         BlurDebugState.srcH = source?.height ?: 0
         if (levels == 0 || workW == 0) return
         drawChain()
-        android.util.Log.d("KawaseBlur", "chain rendered")
         checkGlError("drawFrame")
     }
 
@@ -168,6 +180,7 @@ class KawaseBlurRenderer(
 
     /** Blurs the current source offscreen and returns a CPU bitmap of level 0. */
     fun captureFrame(): Bitmap? {
+        val startNs = System.nanoTime()
         val src = source ?: return null
         src.update()
         if (src.width <= 0 || src.height <= 0) return null
@@ -191,15 +204,63 @@ class KawaseBlurRenderer(
         drawComposite(texs[0], compositeFbo, w, h, flipY)
 
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, compositeFbo)
-        val buf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+        val needed = w * h * 4
+        var buf = readBuffer
+        if (buf == null || readBufferBytes != needed) {
+            buf = ByteBuffer.allocateDirect(needed).order(ByteOrder.nativeOrder())
+            readBuffer = buf
+            readBufferBytes = needed
+        }
+        buf.clear()
         GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         checkGlError("captureFrame")
 
-        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val bmp = nextOutputBitmap(w, h)
         buf.rewind()
         bmp.copyPixelsFromBuffer(buf)
+        recordFps(w, h, (System.nanoTime() - startNs) / 1_000_000f)
         return bmp
+    }
+
+    private fun nextOutputBitmap(w: Int, h: Int): Bitmap {
+        if (outputW != w || outputH != h) {
+            outputBitmaps.fill(null)
+            outputW = w
+            outputH = h
+            outputCursor = 0
+        }
+        val slot = outputCursor % outputBitmaps.size
+        outputCursor++
+        val existing = outputBitmaps[slot]
+        if (existing != null && !existing.isRecycled) return existing
+        val created = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        outputBitmaps[slot] = created
+        return created
+    }
+
+    private fun recordFps(w: Int, h: Int, frameMs: Float) {
+        fpsFrames++
+        frameMsSum += frameMs
+        val now = SystemClock.elapsedRealtime()
+        if (fpsWindowStart == 0L) {
+            fpsWindowStart = now
+            return
+        }
+        val elapsed = now - fpsWindowStart
+        if (elapsed >= 1000) {
+            val fps = (fpsFrames * 1000 / elapsed).toInt()
+            BlurDebugState.fps = fps
+            if (BuildConfig.DEBUG) {
+                android.util.Log.d(
+                    "KawaseBlur",
+                    "snapshot fps=$fps work=${w}x${h} avg=${frameMsSum / fpsFrames}ms",
+                )
+            }
+            fpsFrames = 0
+            frameMsSum = 0f
+            fpsWindowStart = now
+        }
     }
 
     private fun drawPass(
@@ -370,7 +431,6 @@ class KawaseBlurRenderer(
     }
 
     fun setSource(newSource: BlurSource?) {
-        android.util.Log.d("KawaseBlur", "setSource glReady=$glReady src=${newSource?.width}x${newSource?.height}")
         source?.release()
         source = newSource
         if (glReady) {
@@ -378,6 +438,23 @@ class KawaseBlurRenderer(
             workW = 0
             workH = 0
             ensureChain()
+        }
+    }
+
+    /** Swaps the frame bitmap while keeping the GL texture, avoiding per-frame texture churn. */
+    fun setBitmapSource(bitmap: Bitmap) {
+        val existing = source as? BitmapSource
+        if (existing != null) {
+            existing.setBitmap(bitmap)
+        } else {
+            source?.release()
+            val created = BitmapSource(bitmap)
+            source = created
+            if (glReady) {
+                created.prepare(glThread ?: return)
+                workW = 0
+                workH = 0
+            }
         }
     }
 
