@@ -54,5 +54,19 @@ abstract class FtpDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE history ADD COLUMN year INTEGER")
             }
         }
+
+        /**
+         * Data-only backfill: episode rows from older builds get an episode suffix on mediaKey,
+         * so each episode keeps its own resume position. Idempotent; runs on every open.
+         */
+        const val HISTORY_KEY_BACKFILL_SQL =
+            "UPDATE history SET mediaKey = mediaKey || '#' || " +
+                "substr(episodeLabel, 1, instr(episodeLabel || ' ', ' ') - 1) " +
+                "WHERE episodeLabel IS NOT NULL " +
+                "AND episodeLabel GLOB 'S[0-9][0-9]E[0-9]*' " +
+                "AND instr(mediaKey, '#') = 0"
+
+        // Schema changes: bump `version` and add AutoMigration(from = old, to = new) to
+        // `autoMigrations` in the @Database annotation; schema JSONs live in app/schemas.
     }
 }

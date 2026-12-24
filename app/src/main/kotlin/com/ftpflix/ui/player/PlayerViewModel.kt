@@ -485,8 +485,8 @@ class PlayerViewModel @Inject constructor(
             resilientDataSourceFactory.noteLength(key, length ?: 0L)
             _ui.update { it.copy(fileSizeBytes = length ?: 0L) }
             // Resolve the resume position before any source redirect so alternates don't restart.
-            val content = contentKey.ifBlank { key }
-            val resumeMs = history.get(content)?.let { saved ->
+            val resume = resumeKey()
+            val resumeMs = history.get(resume)?.let { saved ->
                 if (!saved.isFinished && saved.positionMs > 0 &&
                     (saved.durationMs == 0L || saved.positionMs < saved.durationMs)
                 ) {
@@ -605,9 +605,10 @@ class PlayerViewModel @Inject constructor(
         }
         val epLabel = currentEpisodeLabel().ifBlank { null }
         val content = contentKey.ifBlank { key }
+        val historyKey = resumeKey()
         persistScope.launch {
             history.save(
-                mediaKey = content,
+                mediaKey = historyKey,
                 groupKey = content,
                 title = title,
                 posterUrl = displayPosterUrl,
@@ -624,6 +625,30 @@ class PlayerViewModel @Inject constructor(
     fun pause() {
         player.pause()
         saveProgressNow()
+    }
+
+    /** SxxEyy of the episode currently loaded, or null for a movie. */
+    private fun currentEpisodeCode(): String? {
+        if (playbackSession.contentKey == contentKey) {
+            playbackSession.current()?.let { ep ->
+                val season = ep.season ?: return@let null
+                val episode = ep.episode ?: return@let null
+                return episodeCode(season, episode)
+            }
+        }
+        val (season, episode) = parseEpisodeLabel(displayEpisodeLabel)
+        return if (season > 0 && episode > 0) episodeCode(season, episode) else null
+    }
+
+    private fun episodeCode(season: Int, episode: Int): String =
+        "S" + season.toString().padStart(2, '0') +
+            "E" + episode.toString().padStart(2, '0')
+
+    /** History key: content key for movies, content key + episode code for series episodes. */
+    private fun resumeKey(): String {
+        val base = contentKey.ifBlank { mediaKey.orEmpty() }
+        val code = currentEpisodeCode() ?: return base
+        return "$base#$code"
     }
 
     /** Display label for the episode currently loaded (real name when known). */
@@ -687,11 +712,24 @@ class PlayerViewModel @Inject constructor(
             )
         }
         resetVideoSize()
+        val baseKey = contentKey.ifBlank { ep.url }
+        val epKey = ep.season?.let { s -> ep.episode?.let { e -> "$baseKey#${episodeCode(s, e)}" } } ?: baseKey
         viewModelScope.launch {
             applyRequestHeaders(ep.headers)
+            val resumeMs = history.get(epKey)?.let { saved ->
+                if (!saved.isFinished && saved.positionMs > 0 &&
+                    (saved.durationMs == 0L || saved.positionMs < saved.durationMs)
+                ) {
+                    saved.positionMs
+                } else 0L
+            } ?: 0L
             RangeProbe.warmup(probeClient, ep.url, ep.headers)
-            if (redirectIfDeadUrl(ep.url)) return@launch
+            if (redirectIfDeadUrl(ep.url, resumeMs)) return@launch
             player.setMediaItem(MediaItem.fromUri(ep.url.toUri()))
+            if (resumeMs > 0) {
+                player.seekTo(resumeMs)
+                lastKnownPositionMs = resumeMs
+            }
             player.prepare()
             player.playWhenReady = true
         }

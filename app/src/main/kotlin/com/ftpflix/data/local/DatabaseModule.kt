@@ -2,6 +2,8 @@ package com.ftpflix.data.local
 
 import android.content.Context
 import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.sqlite.db.SupportSQLiteDatabase
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -17,9 +19,12 @@ object DatabaseModule {
     @Singleton
     fun provideDatabase(@ApplicationContext context: Context): FtpDatabase =
         Room.databaseBuilder(context, FtpDatabase::class.java, FtpDatabase.NAME)
-            .addMigrations(
-                FtpDatabase.MIGRATION_10_11
-            )
+            .addMigrations(FtpDatabase.MIGRATION_10_11)
+            .addCallback(object : RoomDatabase.Callback() {
+                override fun onOpen(db: SupportSQLiteDatabase) {
+                    db.execSQL(FtpDatabase.HISTORY_KEY_BACKFILL_SQL)
+                }
+            })
             // v4–v9 fall back destructively once; v10+ upgrade via the migration above.
             .fallbackToDestructiveMigrationFrom(true, 1, 2, 3, 4, 5, 6, 7, 8, 9)
             .build()
