@@ -5,6 +5,11 @@ import android.content.Context
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.os.Build
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.StrikethroughSpan
+import android.text.style.StyleSpan
+import android.text.style.UnderlineSpan
 import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
@@ -31,6 +36,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -103,6 +109,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -119,6 +126,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.activity.compose.BackHandler
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -1164,26 +1176,97 @@ private fun SubtitleOverlay(player: Player, backdrop: BlurBackdropState?, modifi
     }
     if (cues.isEmpty()) return
     Column(
-        modifier = modifier,
+        modifier = modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        cues.forEach { cue ->
-            val text = cue.text?.toString().orEmpty()
-            if (text.isBlank()) return@forEach
-            GlassBox(
-                backdrop = backdrop,
-                shape = RoundedCornerShape(6.dp),
-                tint = Color.Black.copy(alpha = 0.42f),
-            ) {
-                Text(
-                    text = text,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = Color.White,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                )
+        for (cue in cues) {
+            val alignment = cueAlignment(cue)
+            val widthFraction = cue.size.takeIf { it > 0f }?.coerceIn(0.2f, 1f) ?: 1f
+            Box(Modifier.fillMaxWidth()) {
+                val bitmap = cue.bitmap
+                val annotated = cue.text?.toAnnotatedString()
+                if (bitmap != null) {
+                    // PGS/bitmap subtitles come as images instead of text.
+                    Image(
+                        bitmap = bitmap.asImageBitmap(),
+                        contentDescription = null,
+                        modifier = Modifier
+                            .align(alignment)
+                            .fillMaxWidth(widthFraction),
+                    )
+                } else if (annotated != null && annotated.text.isNotBlank()) {
+                    GlassBox(
+                        backdrop = backdrop,
+                        shape = RoundedCornerShape(6.dp),
+                        tint = Color.Black.copy(alpha = 0.42f),
+                        modifier = Modifier
+                            .align(alignment)
+                            .fillMaxWidth(widthFraction),
+                    ) {
+                        Text(
+                            text = annotated,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Color.White,
+                            textAlign = cueTextAlign(cue),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
             }
+        }
+    }
+}
+
+private fun cueAlignment(cue: Cue): Alignment {
+    if (cue.positionAnchor == Cue.ANCHOR_TYPE_START) return Alignment.CenterStart
+    if (cue.positionAnchor == Cue.ANCHOR_TYPE_END) return Alignment.CenterEnd
+    if (cue.position >= 0f) {
+        return when {
+            cue.position < 35f -> Alignment.CenterStart
+            cue.position > 65f -> Alignment.CenterEnd
+            else -> Alignment.Center
+        }
+    }
+    return when (cue.textAlignment) {
+        android.text.Layout.Alignment.ALIGN_NORMAL -> Alignment.CenterStart
+        android.text.Layout.Alignment.ALIGN_OPPOSITE -> Alignment.CenterEnd
+        else -> Alignment.Center
+    }
+}
+
+private fun cueTextAlign(cue: Cue): TextAlign = when (cueAlignment(cue)) {
+    Alignment.CenterStart -> TextAlign.Start
+    Alignment.CenterEnd -> TextAlign.End
+    else -> TextAlign.Center
+}
+
+/** Keeps bold/italic/colour/underline styling that cue.text carries as spans. */
+private fun CharSequence.toAnnotatedString(): AnnotatedString {
+    if (this !is Spanned) return AnnotatedString(toString())
+    val source = this
+    return buildAnnotatedString {
+        append(source.toString())
+        val spans = source.getSpans(0, source.length, Any::class.java)
+        spans.forEach { span ->
+            val start = source.getSpanStart(span).coerceIn(0, length)
+            val end = source.getSpanEnd(span).coerceIn(0, length)
+            if (end <= start) return@forEach
+            val style: SpanStyle? = when (span) {
+                is StyleSpan -> when (span.style) {
+                    android.graphics.Typeface.BOLD -> SpanStyle(fontWeight = FontWeight.Bold)
+                    android.graphics.Typeface.ITALIC -> SpanStyle(fontStyle = FontStyle.Italic)
+                    android.graphics.Typeface.BOLD_ITALIC -> SpanStyle(fontWeight = FontWeight.Bold, fontStyle = FontStyle.Italic)
+                    else -> null
+                }
+                is UnderlineSpan -> SpanStyle(textDecoration = TextDecoration.Underline)
+                is StrikethroughSpan -> SpanStyle(textDecoration = TextDecoration.LineThrough)
+                is ForegroundColorSpan -> SpanStyle(color = Color(span.foregroundColor))
+                else -> null
+            }
+            style?.let { addStyle(it, start, end) }
         }
     }
 }

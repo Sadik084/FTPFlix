@@ -12,6 +12,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -244,6 +245,7 @@ class PlayerViewModel @Inject constructor(
     private var displayYear: Int? = null
     private var streamHeaders: Map<String, String> = emptyMap()
     private var retried = false
+    private var subtitlePrefApplied = false
     private val rejectedUrls = mutableSetOf<String>()
     private val rejectedHosts = mutableSetOf<String>()
     private var altAttempts = 0
@@ -347,6 +349,7 @@ class PlayerViewModel @Inject constructor(
 
             override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
                 captureTracks()
+                applySavedSubtitlePreference()
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -501,6 +504,7 @@ class PlayerViewModel @Inject constructor(
         audioChannels = 0
         containerMime = null
         applyRequestHeaders()
+        subtitlePrefApplied = false
         SpoolRegistry.releaseAllExcept(SpoolRegistry.key(key, streamHeaders))
         _ui.update { it.copy(
             serverHost = url.host?.takeIf { h -> h.isNotBlank() },
@@ -740,6 +744,7 @@ class PlayerViewModel @Inject constructor(
         altInFlight = false
         mediaKey = ep.url
         streamHeaders = ep.headers
+        subtitlePrefApplied = false
         lastKnownPositionMs = 0
         everStarted = false
         // Fresh episode: drop the previous item's codec/bitrate history.
@@ -1050,9 +1055,62 @@ class PlayerViewModel @Inject constructor(
                                 )
                             }
                         }
+                        // Remember the choice for this movie/episode.
+                        subtitlePrefApplied = true
+                        val selectedKey = if (subtitleGroupIndex == null || subtitleTrackIndex == null) {
+                            SUBTITLE_PREF_OFF
+                        } else {
+                            tracks.groups.getOrNull(subtitleGroupIndex)
+                                ?.takeIf { subtitleTrackIndex in 0 until it.length }
+                                ?.let { subtitleTrackKey(it.getTrackFormat(subtitleTrackIndex)) }
+                                ?: SUBTITLE_PREF_OFF
+                        }
+                        val prefKey = resumeKey()
+                        viewModelScope.launch { playbackSettings.setSubtitlePreference(prefKey, selectedKey) }
                     }
                 }
             .build()
+    }
+
+    private fun subtitleTrackKey(format: Format): String =
+        listOfNotNull(format.language, format.label).joinToString("|").ifBlank { format.id.orEmpty() }
+
+    /** Applies the saved subtitle choice for this movie/episode once per load. */
+    private fun applySavedSubtitlePreference() {
+        if (subtitlePrefApplied) return
+        val tracks = player.currentTracks
+        if (tracks.groups.none { it.type == C.TRACK_TYPE_TEXT }) return
+        subtitlePrefApplied = true
+        val prefKey = resumeKey()
+        viewModelScope.launch {
+            val pref = playbackSettings.subtitlePreference(prefKey) ?: return@launch
+            val params = player.trackSelectionParameters.buildUpon()
+            params.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            if (pref == SUBTITLE_PREF_OFF) {
+                params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                player.trackSelectionParameters = params.build()
+                return@launch
+            }
+            val current = player.currentTracks
+            for (group in current.groups) {
+                if (group.type != C.TRACK_TYPE_TEXT) continue
+                var matched = false
+                for (i in 0 until group.length) {
+                    if (subtitleTrackKey(group.getTrackFormat(i)) == pref) {
+                        params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        params.addOverride(
+                            androidx.media3.common.TrackSelectionOverride(group.mediaTrackGroup, i)
+                        )
+                        matched = true
+                        break
+                    }
+                }
+                if (matched) {
+                    player.trackSelectionParameters = params.build()
+                    return@launch
+                }
+            }
+        }
     }
 
     /** Re-prepares the current item after a play failure. */
@@ -1070,6 +1128,7 @@ class PlayerViewModel @Inject constructor(
 
     private fun playUrl(url: String, positionMs: Long, headers: Map<String, String> = streamHeaders) {
         resetVideoSize()
+        subtitlePrefApplied = false
         lastKnownPositionMs = positionMs
         latestBandwidthBps = 0L
         everStarted = false
@@ -1100,6 +1159,7 @@ class PlayerViewModel @Inject constructor(
     private fun retrySameItem(positionMs: Long) {
         val item = player.currentMediaItem ?: return
         resetVideoSize()
+        subtitlePrefApplied = false
         lastKnownPositionMs = positionMs
         latestBandwidthBps = 0L
         everStarted = false
@@ -1343,6 +1403,7 @@ class PlayerViewModel @Inject constructor(
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED..
                 PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED
         private const val MAX_ALT_ATTEMPTS = 3
+        private const val SUBTITLE_PREF_OFF = "off"
         private const val DECODER_ALT_NOTICE =
             "Your device can't decode this video format. Trying an alternate source..."
         private const val SOURCE_RETRY_NOTICE =
