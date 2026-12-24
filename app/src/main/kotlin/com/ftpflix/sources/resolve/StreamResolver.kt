@@ -9,23 +9,62 @@ import com.ftpflix.data.local.ResolvedStreamDao
 import com.ftpflix.data.local.ResolvedStreamEntity
 import com.ftpflix.domain.parser.TitleNormalizer
 import com.ftpflix.sources.HttpProbe
+import com.ftpflix.sources.circleapi.CircleFtpApi
 import com.ftpflix.sources.circleapi.CircleFtpResolver
+import com.ftpflix.sources.hdhub.HdHubApi
 import com.ftpflix.sources.hdhub.HdHubResolver
 import com.ftpflix.sources.roarzone.RoarZoneApi
 import com.ftpflix.sources.roarzone.RoarZoneResolver
 import com.ftpflix.sources.hyper.HyperApi
 import com.ftpflix.sources.hyper.HyperResolver
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.time.Duration.Companion.milliseconds
+
+/**
+ * Runs [block] for every source in parallel, but returns the first hit in user order.
+ * Once a hit exists, earlier sources get a short grace window before the rest are cancelled.
+ */
+internal suspend fun <T : Any> firstInOrder(
+    items: List<StreamSource>,
+    graceMs: Long = 600L,
+    block: suspend (StreamSource) -> T?,
+): T? = coroutineScope {
+    if (items.isEmpty()) return@coroutineScope null
+    val pending = items.map { s -> s to async { block(s) } }.toMutableList()
+    var result: T? = null
+    var resultIndex = Int.MAX_VALUE
+    while (pending.isNotEmpty()) {
+        if (result != null && pending.none { items.indexOf(it.first) < resultIndex }) break
+        val timeout = if (result == null) Long.MAX_VALUE else graceMs
+        val completed = withTimeoutOrNull(timeout) {
+            select<Pair<StreamSource, Deferred<T?>>> {
+                pending.forEach { entry -> entry.second.onAwait { entry } }
+            }
+        } ?: break
+        pending.remove(completed)
+        val value = runCatching { completed.second.await() }.getOrNull()
+        if (value != null) {
+            val index = items.indexOf(completed.first)
+            if (index < resultIndex) {
+                result = value
+                resultIndex = index
+            }
+        }
+    }
+    pending.forEach { it.second.cancel() }
+    result
+}
 
 data class ResolvedStream(
     val url: String,
@@ -62,10 +101,13 @@ class StreamResolver @Inject constructor(
     ): ResolvedStream? {
         val startedAt = System.currentTimeMillis()
         val baseKey = TitleNormalizer.key(title, year)
+        // Source order/enabled changes must not reuse stale cached results.
+        val settingsTag = sourceFingerprint()
+        val roomKey = "$baseKey@$settingsTag"
         // Per-source cache slot so a pinned source/quality doesn't collide with AUTO.
         val cacheKey =
-            if (source == StreamSource.AUTO && preferredHeight == null) baseKey
-            else "$baseKey|${source.name}|${preferredHeight ?: "best"}"
+            if (source == StreamSource.AUTO && preferredHeight == null) roomKey
+            else "$baseKey|${source.name}|${preferredHeight ?: "best"}@$settingsTag"
         Log.d(TAG, "Resolving stream for title='$title', year=$year, key='$cacheKey', source=$source, force=$force")
 
         if (!force) {
@@ -75,7 +117,7 @@ class StreamResolver @Inject constructor(
             }
             // Room cache for plain AUTO only.
             if (source == StreamSource.AUTO && preferredHeight == null) {
-                val entity = resolvedStreamDao.get(baseKey)
+                val entity = resolvedStreamDao.get(roomKey)
                 // RoarZone URLs embed a ~30 min token; skip if the host is disabled.
                 val ttl = if (entity?.host == RoarZoneApi.HOST_LABEL) ROARZONE_TTL_MS else RESOLVED_TTL_MS
                 val fresh = (entity != null) && ((System.currentTimeMillis() - entity.resolvedAt) <= ttl)
@@ -116,7 +158,7 @@ class StreamResolver @Inject constructor(
         if (source == StreamSource.AUTO && preferredHeight == null) {
             resolvedStreamDao.upsert(
                 ResolvedStreamEntity(
-                    key = baseKey,
+                    key = roomKey,
                     title = title,
                     year = year,
                     url = stream.url,
@@ -139,36 +181,21 @@ class StreamResolver @Inject constructor(
         exclude: Set<String>,
         excludeHosts: Set<String> = emptySet(),
     ): ResolvedStream? {
-        // Smaller encodes are often real H.264 even when the 1080p one is mislabeled HEVC.
-        val lower = resolve(title, year, imdbId, tmdbId, force = true, preferredHeight = 720)
-        if (lower != null && lower.url !in exclude && !isHostExcluded(lower, excludeHosts) && likelyAlive(lower)) {
-            Log.d(TAG, "resolveAlternate 720p '$title' -> ${lower.url}")
-            return lower
-        }
         val order = sourceSettings.sourceOrder.first()
         val enabled = sourceSettings.enabledSources.first()
-        val active = order.filter { it in enabled }
-        val results = coroutineScope {
-            active.map { s ->
-                async {
-                    val hit = when (s) {
-                        StreamSource.CIRCLE_FTP -> tryCircle(title, year, null)
-                        StreamSource.ROAR_ZONE -> tryRoar(imdbId, title, year, null)
-                        StreamSource.HD_HUB -> tryHdHub(imdbId, null)
-                        StreamSource.HYPER -> tryHyper(imdbId, null)
-                        StreamSource.AUTO -> null
-                    }
-                    s to hit
-                }
-            }.awaitAll()
-        }
-        for ((s, hit) in results) {
-            if (hit != null && hit.url !in exclude && !isHostExcluded(hit, excludeHosts) && likelyAlive(hit)) {
+        val active = order.filter { it in enabled && it != StreamSource.AUTO }
+        if (active.isEmpty()) return null
+        suspend fun attempt(preferredHeight: Int?): ResolvedStream? =
+            firstInOrder(active) { s ->
+                val hit = runSource(s, title, year, imdbId, preferredHeight) ?: return@firstInOrder null
+                if (hit.url in exclude || isHostExcluded(hit, excludeHosts)) return@firstInOrder null
+                if (!likelyAlive(hit)) return@firstInOrder null
                 Log.d(TAG, "resolveAlternate ${s.name} '$title' -> ${hit.url}")
-                return hit
+                hit
             }
-        }
-        return null
+        // Smaller encodes are often real H.264 even when the 1080p one is mislabeled HEVC.
+        attempt(720)?.let { return it }
+        return attempt(null)
     }
 
     /** Prefer attempts over HEAD: only definitive refusals are skipped. */
@@ -200,17 +227,12 @@ class StreamResolver @Inject constructor(
                 val enabled = sourceSettings.enabledSources.first()
                 val active = order.filter { it in enabled }
                 if (active.isEmpty()) return null
-                val results = coroutineScope {
-                    active.map { s ->
-                        async { s to runSource(s, title, year, imdbId, preferredHeight) }
-                    }.awaitAll()
-                }
-                for ((s, hit) in results) {
-                    if (hit != null) {
+                val hit = firstInOrder(active) { s ->
+                    runSource(s, title, year, imdbId, preferredHeight)?.also {
                         Log.d(TAG, "${s.name} resolved '$title'")
-                        return hit
                     }
                 }
+                if (hit != null) return hit
             }
             StreamSource.CIRCLE_FTP -> tryCircle(title, year, preferredHeight)?.let { return it }
             StreamSource.ROAR_ZONE -> tryRoar(imdbId, title, year, preferredHeight)?.let { return it }
@@ -271,11 +293,19 @@ class StreamResolver @Inject constructor(
             }
         }.getOrNull()
 
+    private suspend fun sourceFingerprint(): String {
+        val order = sourceSettings.sourceOrder.first()
+        val enabled = sourceSettings.enabledSources.first()
+        return order.joinToString(",") { it.name } + "|" +
+            enabled.sortedBy { it.ordinal }.joinToString(",") { it.name }
+    }
+
     private suspend fun isHostEnabled(host: String): Boolean = when (host) {
+        CircleFtpApi.HOST_LABEL -> sourceHealth.circleFtpEnabled.first()
         RoarZoneApi.HOST_LABEL -> sourceHealth.roarZoneEnabled.first()
-        // Hyper results have no health gate; never fall through to the CircleFTP check.
-        HyperApi.HOST_LABEL -> true
-        else -> sourceHealth.circleFtpEnabled.first()
+        // Addon results (HdHub, Hyper) have no health gate.
+        HdHubApi.HOST_LABEL, HyperApi.HOST_LABEL -> true
+        else -> true
     }
 
     private inline fun <T> runCatchingSuspend(block: () -> T): Result<T> = try {
@@ -317,8 +347,8 @@ class StreamResolver @Inject constructor(
     companion object {
         private const val TAG = "StreamResolver"
         private const val API_TIMEOUT_MS = 15_000L
-        private const val NEGATIVE_TTL_MS = 5 * 60_000L
-        private const val RESOLVED_TTL_MS = 7 * 24 * 60 * 60_000L
+        private const val NEGATIVE_TTL_MS = 30_000L
+        private const val RESOLVED_TTL_MS = 6 * 60 * 60_000L
         /** RoarZone stream URLs embed the Emby access token; keep them well under its life. */
         private const val ROARZONE_TTL_MS = 25 * 60_000L
         private const val L1_RESOLVE_TTL_MS = 60_000L

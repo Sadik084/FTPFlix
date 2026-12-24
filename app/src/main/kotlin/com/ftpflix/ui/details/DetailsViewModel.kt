@@ -470,6 +470,34 @@ class DetailsViewModel @Inject constructor(
         prepareEpisodePlayback(episode)
         val (_, uiMetadata, _, _, _, _, _, _, _, _, _, _, _, uiSelectedSource, uiQualityHeight, _, _, _, _) =
             _ui.value
+        // RoarZone episode listed in the catalog without an HLS URL: build it on tap.
+        if (episode.url.isBlank() && episode.lazyItemId != null) {
+            viewModelScope.launch {
+                _ui.update { it.copy(resolvingEpisode = true, episodeError = null) }
+                val resolved = seriesResolver.resolvePendingEpisode(episode)
+                if (resolved != null) {
+                    val flat = playbackSession.episodes.toMutableList()
+                    val index = flat.indexOfFirst {
+                        it.season == episode.season && it.episode == episode.episode && it.lazyItemId == episode.lazyItemId
+                    }
+                    if (index >= 0) {
+                        flat[index] = resolved
+                        playbackSession.episodes = flat
+                    }
+                    _ui.update {
+                        it.copy(
+                            resolvingEpisode = false,
+                            pendingPlay = playRequestFor(resolved, resolved.url, resolved.headers),
+                        )
+                    }
+                } else {
+                    _ui.update {
+                        it.copy(resolvingEpisode = false, episodeError = "No source has this episode yet.")
+                    }
+                }
+            }
+            return
+        }
         // TMDB-only episode: no source url yet, resolve on demand.
         if (episode.url.isBlank()) {
             viewModelScope.launch {
@@ -546,7 +574,7 @@ class DetailsViewModel @Inject constructor(
         private const val TAG = "DetailsViewModel"
     }
 
-    private fun playRequestFor(episode: EpisodeStream, url: String): PlayRequest {
+    private fun playRequestFor(episode: EpisodeStream, url: String, headers: Map<String, String> = episode.headers): PlayRequest {
         val (uiContentKey, uiMetadata, _, _, _, _, _, _, _, _, _, uiEpisodeNames, _, _, _, _, _, _) = _ui.value
         val name = uiEpisodeNames[episode.season]?.get(episode.episode)
             ?: "Episode ${episode.episode ?: ""}"
@@ -560,7 +588,7 @@ class DetailsViewModel @Inject constructor(
             posterUrl = uiMetadata?.posterUrl,
             episodeLabel = episodeTitle,
             year = uiMetadata?.year,
-            headers = episode.headers,
+            headers = headers,
         )
     }
 

@@ -8,6 +8,7 @@ import com.ftpflix.domain.parser.TitleNormalizer
 import com.ftpflix.sources.circleapi.CircleFtpResolver
 import com.ftpflix.sources.hdhub.HdHubApi
 import com.ftpflix.sources.hdhub.HdHubResolver
+import com.ftpflix.sources.roarzone.RoarZoneApi
 import com.ftpflix.sources.roarzone.RoarZoneResolver
 import com.ftpflix.sources.hyper.HyperApi
 import com.ftpflix.sources.hyper.HyperResolver
@@ -41,7 +42,7 @@ class SeriesResolver @Inject constructor(
         seasonCount: Int? = null,
     ): SeriesCatalog? {
         val startedAt = System.currentTimeMillis()
-        val key = TitleNormalizer.key(title, year)
+        val key = TitleNormalizer.key(title, year) + "@" + sourceFingerprint()
         Log.d(TAG, "resolveSeries title='$title', year=$year, key='$key'")
 
         catalogCache.get(key)?.let {
@@ -49,16 +50,16 @@ class SeriesResolver @Inject constructor(
             return it
         }
 
-        // Ask all browse sources at once, then keep the first one that has episodes.
+        // Ask all browse sources at once, then keep the first one in user order that has episodes.
         val order = sourceSettings.sourceOrder.first()
         val enabled = sourceSettings.enabledSources.first()
         val browse = order.filter { it == StreamSource.CIRCLE_FTP || it == StreamSource.ROAR_ZONE }
             .filter { it in enabled }
-        val results = coroutineScope {
-            browse.map { s -> async { s to rawEpisodesFrom(s, title, year, imdbId, seasonCount) } }
-                .awaitAll()
-        }
-        val winner = results.firstOrNull { (_, eps) -> eps.isNotEmpty() } ?: return null
+        val winner = firstInOrder(browse) { s ->
+            rawEpisodesFrom(s, title, year, imdbId, seasonCount)
+                .takeIf { it.isNotEmpty() }
+                ?.let { s to it }
+        } ?: return null
         val episodes = winner.second
 
         val catalog = buildCatalog(title, episodes)
@@ -150,6 +151,20 @@ class SeriesResolver @Inject constructor(
         else -> null
     }
 
+    private suspend fun sourceFingerprint(): String {
+        val order = sourceSettings.sourceOrder.first()
+        val enabled = sourceSettings.enabledSources.first()
+        return order.joinToString(",") { it.name } + "|" +
+            enabled.sortedBy { it.ordinal }.joinToString(",") { it.name }
+    }
+
+    /** Resolves a catalog episode that was listed without a play URL (RoarZone). */
+    suspend fun resolvePendingEpisode(episode: EpisodeStream): EpisodeStream? {
+        val itemId = episode.lazyItemId ?: return null
+        if (episode.host != RoarZoneApi.HOST_LABEL) return null
+        return roarZone.hydrate(episode, itemId)
+    }
+
     /** Another playable stream for the same episode, preferring the failed resolution in the same source. */
     suspend fun alternateEpisode(
         title: String,
@@ -166,22 +181,29 @@ class SeriesResolver @Inject constructor(
         val enabled = sourceSettings.enabledSources.first()
         val failedSource = sourceForHost(failedUrl)
 
-        fun pick(candidates: Sequence<EpisodeStream>, preferRes: String?): EpisodeStream? {
+        suspend fun pick(candidates: List<EpisodeStream>, preferRes: String?): EpisodeStream? {
             val fit = candidates.filter {
-                it.url !in exclude && it.season == season && it.episode == episode
+                it.season == season && it.episode == episode &&
+                    it.url !in exclude && (it.url.isNotBlank() || it.lazyItemId != null)
             }
-            return fit.firstOrNull { preferRes == null || resolutionOf(it.title) == preferRes }
-                ?: fit.firstOrNull()
+            val ordered = fit.sortedByDescending { preferRes != null && resolutionOf(it.title) == preferRes }
+            for (candidate in ordered) {
+                val ready = if (candidate.url.isBlank() && candidate.lazyItemId != null) {
+                    resolvePendingEpisode(candidate)
+                } else candidate
+                if (ready != null && ready.url.isNotBlank() && ready.url !in exclude) return ready
+            }
+            return null
         }
 
         if (failedSource != null && failedSource in enabled) {
-            val sameSource = rawEpisodesFrom(failedSource, title, year, imdbId, seasonCount).asSequence()
+            val sameSource = rawEpisodesFrom(failedSource, title, year, imdbId, seasonCount)
             pick(sameSource, resolutionOf(failedUrl))?.let { return it }
         }
 
         for (s in order) {
             if (s !in enabled || s == failedSource) continue
-            val candidates = rawEpisodesFrom(s, title, year, imdbId, seasonCount).asSequence()
+            val candidates = rawEpisodesFrom(s, title, year, imdbId, seasonCount)
             pick(candidates, null)?.let { return it }
         }
 

@@ -31,6 +31,13 @@ class RoarZoneResolver @Inject constructor(
         return api.hlsUrl(itemId, token)
     }
 
+    /** Builds the play URL for a catalog episode that was listed without one. */
+    suspend fun hydrate(episode: EpisodeStream, itemId: String): EpisodeStream? {
+        val token = api.currentToken() ?: return null
+        val url = api.hlsUrl(itemId, token) ?: return null
+        return episode.copy(url = url)
+    }
+
     private fun EmbyItem.matchesQuery(imdbId: String?, title: String): Boolean =
         (imdbId != null) || matchesTitle(name.orEmpty(), year, title, queryYear = null)
 
@@ -47,15 +54,14 @@ class RoarZoneResolver @Inject constructor(
         }
         if (candidates.isEmpty()) return null
 
-        val token = api.currentToken() ?: return null
-        var best: Pair<String, Int>? = null
-        for (item in candidates) {
-            val url = api.hlsUrl(item.id!!, token) ?: continue
+        val scored = candidates.mapNotNull { item ->
             val score = movieScore(title, item, preferredHeight)
-            if (score <= 0) continue
-            if ((best == null) || (score > best.second)) best = url to score
+            if (score <= 0) null else item to score
         }
-        val (winnerUrl, winnerScore) = best ?: return null
+        val (winner, winnerScore) = scored.maxByOrNull { it.second } ?: return null
+        val token = api.currentToken() ?: return null
+        // Only ask PlaybackInfo for the winner, not every candidate.
+        val winnerUrl = api.hlsUrl(winner.id!!, token) ?: return null
 
         Log.d(TAG, "RoarZone resolved '$title' -> $winnerUrl (score=$winnerScore)")
         return ResolvedStream(winnerUrl, RoarZoneApi.HOST_LABEL, sizeDisplay = "")
@@ -74,30 +80,38 @@ class RoarZoneResolver @Inject constructor(
             ?.id
             ?: return emptyList()
 
-        val token = api.currentToken() ?: return emptyList()
-        val known = seasonCount?.coerceIn(1, MAX_SEASONS) ?: 1
+        val known = seasonCount?.coerceIn(1, MAX_SEASONS) ?: MAX_SEASONS
         val episodes = ArrayList<EpisodeStream>()
+        var emptyStreak = 0
         for (season in 1..MAX_SEASONS) {
             val eps = runCatching { api.episodes(seriesId, season) }.getOrDefault(emptyList())
             if (eps.isEmpty()) {
-                // Keep probing up to the known season count.
-                if (season >= known) break
-                continue
+                if (season < known) {
+                    // No TMDB season count: stop after two empty seasons in a row.
+                    if (seasonCount == null) {
+                        emptyStreak++
+                        if (emptyStreak >= 2) break
+                    }
+                    continue
+                }
+                break
             }
+            emptyStreak = 0
             for (ep in eps) {
                 val id = ep.id ?: continue
                 val epNum = ep.indexNumber ?: continue
                 // The addon requires MediaSources to be present before offering a stream.
                 if (ep.mediaSources.isEmpty()) continue
-                val url = api.hlsUrl(id, token) ?: continue
+                // HLS URL is resolved lazily when this episode is played (no PlaybackInfo storm).
                 episodes += EpisodeStream(
-                    url = url,
+                    url = "",
                     host = RoarZoneApi.HOST_LABEL,
                     title = ep.name.orEmpty(),
                     season = ep.parentIndexNumber ?: season,
                     episode = epNum,
                     sizeDisplay = "",
                     score = episodeScore(ep.qualityText, preferredHeight),
+                    lazyItemId = id,
                 )
             }
         }

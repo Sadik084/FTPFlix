@@ -4,6 +4,9 @@ import android.util.Log
 import com.ftpflix.core.util.formatBytes
 import com.ftpflix.sources.HttpProbe
 import com.ftpflix.sources.resolve.ResolvedStream
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -73,10 +76,19 @@ class HyperResolver @Inject constructor(
 
         val target = preferredHeight ?: DEFAULT_AUTO_HEIGHT
         // Closest tier to the requested height, then higher res.
-        val chosen = usable.minWith(
+        val ranked = usable.sortedWith(
             compareBy<Usable> { it.distanceTo(target) }
                 .thenByDescending(Usable::height),
         )
+        val alive = coroutineScope {
+            ranked.map { candidate ->
+                async { candidate to (withTimeoutOrNull(PROBE_TIMEOUT_MS.seconds) { httpProbe.canOpen(candidate.url, candidate.headers) } == true) }
+            }.awaitAll().toMap()
+        }
+        val chosen = ranked.firstOrNull { alive[it] == true } ?: run {
+            Log.w(TAG, "hyper no live stream (loaded=${streams.size})")
+            return null
+        }
 
         val sizeDisplay = chosen.videoSize?.let { formatBytes(it) }
             ?: withTimeoutOrNull(3.seconds) { httpProbe.contentLength(chosen.url, chosen.headers) }
@@ -102,6 +114,8 @@ class HyperResolver @Inject constructor(
         if (ARCHIVE_EXT.containsMatchIn(url)) return null
 
         val title = s.title.orEmpty()
+        // Locked/premium entries are not real playable streams.
+        if (LOCKED_TEXT.containsMatchIn(title) || LOCKED_TEXT.containsMatchIn(url)) return null
         val height = resolutionRegex.find(title)?.groupValues?.get(1)?.toIntOrNull()
             ?: when {
                 title.contains("4K", ignoreCase = true) || title.contains("UHD", ignoreCase = true) -> 2160
@@ -116,6 +130,8 @@ class HyperResolver @Inject constructor(
     companion object {
         private const val TAG = "HyperResolver"
         private const val FETCH_TIMEOUT_MS = 12L
+        private const val PROBE_TIMEOUT_MS = 3L
+        private val LOCKED_TEXT = Regex("""(?i)\b(premium|locked|subscribe|members only|download only)\b""")
         private val ARCHIVE_EXT = Regex("""(?i)\.(zip|rar|7z|tar|gz|bz2|xz)$""")
         /** "Auto" quality targets 1080p (falls to the nearest tier when absent). */
         private const val DEFAULT_AUTO_HEIGHT = 1080

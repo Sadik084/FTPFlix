@@ -87,7 +87,10 @@ class HdHubResolver @Inject constructor(
                 async { candidate to (withTimeoutOrNull(PROBE_TIMEOUT_MS.seconds) { httpProbe.canOpen(candidate.url) } == true) }
             }.awaitAll().toMap()
         }
-        val chosen = ranked.firstOrNull { alive[it] == true } ?: ranked.first()
+        val chosen = ranked.firstOrNull { alive[it] == true } ?: run {
+            Log.w(TAG, "hdhub no live stream (ranked=${ranked.size})")
+            return null
+        }
         val (chosenUrl, chosenHeight, chosenVideoSize, _) = chosen
 
         val sizeDisplay = chosenVideoSize?.let { formatBytes(it) }

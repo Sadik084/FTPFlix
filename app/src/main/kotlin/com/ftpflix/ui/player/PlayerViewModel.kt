@@ -815,7 +815,8 @@ class PlayerViewModel @Inject constructor(
         }
         viewModelScope.launch {
             val meta = resolveMetadata()
-            val resolved = seriesResolver.alternateEpisode(
+            val pending = if (ep.lazyItemId != null) seriesResolver.resolvePendingEpisode(ep) else null
+            val resolved = pending ?: seriesResolver.alternateEpisode(
                 title = displayTitle,
                 year = displayYear,
                 imdbId = meta?.imdbId,

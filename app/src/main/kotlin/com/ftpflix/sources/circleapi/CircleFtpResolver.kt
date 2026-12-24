@@ -193,7 +193,7 @@ class CircleFtpResolver @Inject constructor(
 
     // Check file size for display.
     private suspend fun probeSize(url: String): String {
-        val size = withTimeoutOrNull(3.seconds) { httpProbe.contentLength(url) }
+        val size = withTimeoutOrNull(1.seconds) { httpProbe.contentLength(url) }
         return size?.let { com.ftpflix.core.util.formatBytes(it) } ?: ""
     }
 

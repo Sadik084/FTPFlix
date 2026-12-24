@@ -12,6 +12,8 @@ data class EpisodeStream(
     val sizeDisplay: String,
     val score: Int,
     val headers: Map<String, String> = emptyMap(),
+    /** Upstream item id for sources whose play URL is resolved lazily on play (RoarZone). */
+    val lazyItemId: String? = null,
 )
 
 @Immutable
